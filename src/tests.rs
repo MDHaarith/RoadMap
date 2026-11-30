@@ -67,6 +67,13 @@ impl FakeAI {
                 }
                 seen2.lock().unwrap().push(b.clone());
                 let system = b["messages"][0]["content"].as_str().unwrap();
+                let schema = b["response_format"]["json_schema"]["name"].as_str();
+                if matches!(schema, Some(
+                    "blueprint" | "course" | "lessons" | "changes" | "lesson" | "audit" | "challenge" | "walkthrough"
+                )) {
+                    assert_eq!(b["messages"][0]["role"], "system");
+                    assert!(system.contains(prompts::COURSE_ACCURACY), "{schema:?} missed the accuracy rules");
+                }
                 // The tutor's changing state rides in a message of its own just before the learner's newest one.
                 let every = list(&b["messages"]).iter().map(|m| string(&m["content"])).collect::<Vec<_>>().join("\n");
                 let user = string(&b["messages"][1]["content"]);
@@ -162,7 +169,7 @@ impl FakeAI {
                     json!({"title":"Demo","stages":[{"title":"S","phases":[{"title":"P","lessons":[{"title":"Entry","files":["app.py","fake.py"]}]},{"title":"Later","lessons":[{"title":"Later"}]}]}]}).to_string()
                 } else if system.contains("You plan a long course") {
                     assert!(user.contains("Size: about six months"), "{user}");
-                    json!({"title":"Bake bread","summary":"s","stages":[{"title":"Basics","blurb":"Ends with a loaf.","phases":[{"title":"Dough","blurb":"b","lessons":[{"title":"Mix","goal":"Mix a dough."},{"title":"Knead","goal":"Knead it."}]}]},"junk",{"title":"","blurb":"","phases":[{"title":"Bake","blurb":"b","lessons":[{"title":"Heat","goal":"Heat it."}]}]}]}).to_string()
+                    json!({"title":"Bake bread","summary":"s","needs":[{"name":"Oven thermometer","stage":2}],"stages":[{"title":"Basics","blurb":"Ends with a loaf.","phases":[{"title":"Dough","blurb":"b","lessons":[{"title":"Mix","goal":"Mix a dough."},{"title":"Knead","goal":"Knead it."}]}]},"junk",{"title":"","blurb":"","phases":[{"title":"Bake","blurb":"b","lessons":[{"title":"Heat","goal":"Heat it."}]}]}]}).to_string()
                 } else if system.contains("You write the lessons for one phase") {
                     assert!(
                         user.contains("outline only]. Goal: ")
@@ -202,8 +209,10 @@ impl FakeAI {
                     if !names.is_empty()
                         && b["messages"].as_array().unwrap().last().unwrap()["role"] == "user"
                     {
-                        assert_eq!(names, vec!["search_course", "get_lesson", "run_exercise_tests", "read_video_transcript"]);
-                        let calls = [("run_exercise_tests", "{}"), ("get_lesson", "{\"id\":\"1.1\"}"), ("rm_rf", "{}"), ("get_lesson", "not json")]
+                        assert_eq!(names, vec!["search_course", "get_lesson", "run_exercise_tests", "show_chart", "show_visual", "read_video_transcript"]);
+                        let calls = [("run_exercise_tests", "{}"), ("get_lesson", "{\"id\":\"1.1\"}"), ("rm_rf", "{}"), ("get_lesson", "not json"),
+                            ("show_chart", r#"{"title":"Rise","kind":"line","labels":["0h","1h"],"series":[{"name":"Height","values":[1,2]}]}"#), ("show_chart", r#"{"kind":"line","labels":["0h"]}"#),
+                            ("show_visual", r#"{"title":"Login flow","kind":"flowchart","nodes":[{"id":"a","label":"Start"},{"id":"b","label":"Done"}],"edges":[{"from":"a","to":"b","label":""}]}"#)]
                             .iter().enumerate().map(|(i,(n,a))| json!({"id":format!("c{i}"),"type":"function","function":{"name":n,"arguments":a}})).collect::<Vec<_>>();
                         msg = Some(json!({"content":null,"tool_calls":calls}));
                     }
@@ -422,7 +431,7 @@ fn python_spec_end_to_end() {
     }
     assert_eq!(
         got,
-        json!({"base":ai.base,"model":"m","small":"","usage":{},"prices":{},"key_set":true,"theme":"dark","videos":{"style":"","length":"","lang":"","recent":""},"effort":"medium","damaged":0,"goal":3,"os":std::env::consts::OS,"unsandboxed":false})
+        json!({"base":ai.base,"model":"m","small":"","usage":{},"prices":{},"key_set":true,"theme":"dark","videos":{"style":"","length":"","lang":"","recent":""},"effort":"medium","damaged":0,"goal":3,"os":std::env::consts::OS,"unsandboxed":false,"telemetry":true})
     );
     assert_eq!(
         fs::metadata(&app.conf).unwrap().permissions().mode() & 0o777,
@@ -747,10 +756,8 @@ fn python_spec_end_to_end() {
         json!([{"id":cid,"title":"Bake bread","summary":"From flour to loaf.","total":1,"done":1,"paused":false,"project":false,"next":null}])
     );
     let chat = json!({"course":cid,"lesson":"1.1","messages":[{"role":"user","content":"hint?"}]});
-    assert_eq!(
-        call(&base, "POST", "api/chat", chat.clone()).1,
-        json!({"text":"hint for: 1.1: Mix"})
-    );
+    let reply = call(&base, "POST", "api/chat", chat.clone()).1;
+    assert_eq!((reply["text"].as_str(), reply["charts"][0]["title"].as_str()), (Some("hint for: 1.1: Mix"), Some("Rise")));
     // Not ai.last(): opening the course started a background prefetch whose AI calls can land after the chat's.
     let last = ai.last_with("hint?");
     let results = list(&last["messages"])
@@ -758,26 +765,32 @@ fn python_spec_end_to_end() {
         .filter(|m| m["role"] == "tool")
         .map(|m| string(&m["content"]))
         .collect::<Vec<_>>();
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 7);
+    assert_eq!(results[6], "It is shown to the learner under your reply.");
+    assert_eq!(results[4], "The chart is shown to the learner under your reply.");
+    assert!(results[5].starts_with("Nothing was drawn"));
     assert_eq!(results[0], "All tests passed\n");
     assert!(results[1].starts_with("Lesson 1.1: Mix"));
     assert_eq!(results[2], "That tool or argument does not exist.");
     assert_eq!(results[2], results[3]);
-    let (mut pieces, mut statuses, mut steps) = (String::new(), Vec::new(), Vec::new());
-    let answer = app.chat_stream_with(&chat, &mut |piece| { pieces.push_str(piece); Ok(()) }, &mut |s, done| if done { steps.push(s.to_string()) } else { statuses.push(s.to_string()) }).unwrap();
+    let (mut pieces, mut statuses, mut steps, mut drawn) = (String::new(), Vec::new(), Vec::new(), Vec::new());
+    let answer = app.chat_stream_with(&chat, &mut |piece| { pieces.push_str(piece); Ok(()) }, &mut |s, done| if done { steps.push(s.to_string()) } else { statuses.push(s.to_string()) }, &mut |c| drawn.push(c.clone())).unwrap();
+    assert_eq!((drawn.len(), drawn[0]["title"].as_str(), drawn[0]["series"][0]["role"].as_str(), drawn[1]["kind"].as_str()), (2, Some("Rise"), Some("actual"), Some("flowchart")));
     assert_eq!(answer, "hint for: 1.1: Mix");
     assert_eq!(pieces, answer);
     assert_eq!(statuses[0], "Running your exercise tests");
     assert_eq!(statuses[1], "Reading another lesson");
     assert_eq!(statuses.last().unwrap(), "Writing the answer");
     // Only the tool calls that worked are kept as steps, and they are saved with the reply.
-    assert_eq!(steps, ["Ran your exercise tests", "Read lesson 1.1"]);
+    assert_eq!(steps, ["Ran your exercise tests", "Read lesson 1.1", "Drew a chart: Rise", "Drew Login flow"]);
     let saved = app.read_side(&app.chat_file(&cid).unwrap());
     assert_eq!(saved["1.1"][1]["steps"], json!(steps));
+    assert_eq!(saved["1.1"][1]["charts"], json!(drawn));
     let again = json!({"course":cid,"lesson":"1.1","messages":[saved["1.1"][0],saved["1.1"][1],{"role":"user","content":"hint?"}]});
     app.chat_stream(&again, &mut |_| Ok(())).unwrap();
-    assert!(list(&ai.last_with("hint?")["messages"]).iter().all(|m| m.get("steps").is_none()));
+    assert!(list(&ai.last_with("hint?")["messages"]).iter().all(|m| m.get("steps").is_none() && m.get("charts").is_none()));
     assert_eq!(app.read_side(&app.chat_file(&cid).unwrap())["1.1"][1]["steps"], json!(steps));
+    assert_eq!(app.read_side(&app.chat_file(&cid).unwrap())["1.1"][1]["charts"], json!(drawn));
     assert!(app.tool_result(&app.load(&cid).unwrap(), &json!({"id":"1.1"}), "search_course", &json!({"words":"hydration"})).unwrap().starts_with("Lesson 1.1 Mix (lesson): "));
     assert_eq!(ai.last_with("hint?")["stream"], true);
     assert_eq!(
@@ -785,7 +798,7 @@ fn python_spec_end_to_end() {
             .iter()
             .filter(|m| m["role"] == "tool")
             .count(),
-        4
+        7
     );
     app.day_offset.store(4, Ordering::Relaxed);
     let due = call(&base, "GET", "api/review", json!({})).1;
@@ -937,7 +950,7 @@ fn python_spec_end_to_end() {
     ai.reject.store(true, Ordering::Relaxed);
     assert_eq!(
         call(&base, "POST", "api/chat", chat).1,
-        json!({"text":"hint for: 1.1: Mix"})
+        json!({"text":"hint for: 1.1: Mix","charts":[]})
     );
     assert_eq!(
         call(
@@ -1393,6 +1406,10 @@ fn long_roadmap_outline_expand_and_revise() {
     let o = app
         .route("POST", &format!("{path}/revise"), &json!({"ask":"industry level"}))
         .unwrap();
+    let request = string(&ai.last_with("My request: industry level")["messages"][1]["content"]);
+    assert!(request.contains(&before["needs"].to_string()));
+    assert!(request.contains("Stage 2, phase 2: Bake"));
+    assert!(request.contains("Goal: Mix a dough.") && request.contains("Checks: d"));
     assert_eq!(app.load(&cid).unwrap(), before);
     let opts = list(&o["options"]);
     assert_eq!(opts.iter().map(|x| string(&x["label"])).collect::<Vec<_>>(), ["Industry phase", "Smaller"]);
@@ -1416,7 +1433,7 @@ fn long_roadmap_outline_expand_and_revise() {
         [("Dough".to_string(), json!(0)), ("In industry".to_string(), json!(0))]
     );
     let new = &c["phases"][1]["lessons"];
-    assert_eq!(new, &json!([{"id":"3.1","title":"Real ovens","goal":"g","concepts":[],"tasks":[],"done":[],"query":"Real ovens","lookups":[],"files":[],"warn":"","charts":[],"stub":true,"added":true,"known":{}}]));
+    assert_eq!(new, &json!([{"id":"3.1","title":"Real ovens","goal":"g","concepts":[],"tasks":[],"done":[],"query":"Real ovens","lookups":[],"files":[],"warn":"","charts":[],"visuals":[],"stub":true,"added":true,"known":{}}]));
 
     // One lesson: a started one stays; an unstarted one gets previewed options, and applying one rewrites it in place.
     let edit = format!("{path}/edit");
@@ -1482,7 +1499,7 @@ fn ideas_mistakes_search_setup_and_exports() {
     app.reviewed(cid, "1.1", true, |_| Some("0".into())).unwrap();
     assert_eq!(r("GET", "api/mistakes", json!({})).unwrap()["items"][0]["fixed"], true);
 
-    app.save_chat(cid, "1.1", &[json!({"role":"user","content":"why autolyse?"})], "It hydrates the flour.", &[]);
+    app.save_chat(cid, "1.1", &[json!({"role":"user","content":"why autolyse?"})], "It hydrates the flour.", &[], &[]);
     let kinds = |q: &str| {
         list(&r("POST", "api/search", json!({"q":q})).unwrap()["results"])
             .iter()
@@ -1683,8 +1700,10 @@ fn mcp_transport_and_tools() {
     assert_eq!(replies[0]["result"]["serverInfo"]["name"],"roadmap");
     assert_eq!(replies[1]["result"],json!({}));
     let names=list(&replies[2]["result"]["tools"]).iter().map(|t|string(&t["name"])).collect::<HashSet<_>>();
-    assert_eq!(names, ["list_roadmaps","get_roadmap","create_roadmap","write_lessons","get_progress","add_idea","search"].into_iter().map(String::from).collect());
-    assert!(replies[3].to_string().contains("Bread"));
+    assert_eq!(names, ["list_roadmaps","get_roadmap","create_roadmap","write_lessons","write_practice","get_progress","add_idea","search"].into_iter().map(String::from).collect());
+    let prompt = replies[3]["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(prompt.contains("Bread"));
+    assert_eq!(prompt.matches(prompts::COURSE_ACCURACY).count(), 1);
     assert_eq!(replies[4]["error"]["code"],-32700);
     assert_eq!(replies[5]["error"]["code"],-32601);
     assert_eq!(replies[6]["result"]["isError"],true);
@@ -1701,7 +1720,7 @@ fn mcp_roadmap_lifecycle() {
         if reply["result"]["isError"]==true{return reply["result"].clone();}
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
-    let full=json!({"title":"Mix","tasks":["Mix flour"],"done":["Dough mixed"]});
+    let full=json!({"title":"Mix","tasks":["Mix flour"],"done":["Dough mixed"],"practice":{"quiz":[{"q":"Q1","options":["a","b"],"answer":1,"why":"w"}],"exercise":{"lang":"python","title":"t","prompt":"p","starter":"","tests":"import main"}}});
     let created=call("create_roadmap",json!({"roadmap":{"title":"x".repeat(250),"needs":[{"name":"unsafe","kind":"tool","command":"sh; bad"}],"stages":[{"title":"Bread","phases":[{"title":"Dough","lessons":[full,{"title":"Bake"},false,{"title":"Serve"}]}]}]}}));
     let id=created["id"].as_str().unwrap();let mut c=app.load(id).unwrap();
     assert_eq!(string(&c["title"]).len(),200);assert_eq!(c["needs"][0]["command"],"");
@@ -1723,6 +1742,16 @@ fn mcp_roadmap_lifecycle() {
     assert_eq!(call("add_idea",json!({"text":"BREAD IDEA"}))["notes"][0],"BREAD IDEA");
     assert_eq!(call("add_idea",json!({"text":" "}))["isError"],true);
     assert!(call("search",json!({"query":"Mix"})).to_string().contains("Mix"));
+    // Practice comes in with the lesson, and write_practice adds to the bank without replacing the exercise.
+    assert_eq!(app.load(id).unwrap()["phases"][0]["lessons"][0]["practice"]["exercise"]["lang"],"python");
+    let q=|q:&str|json!({"q":q,"options":["a","b"],"answer":0,"why":"w"});
+    let more=call("write_practice",json!({"id":id,"lesson":"1.1","quiz":[q("Q1"),q("Q2")],"exercise":{"lang":"python","title":"x","prompt":"x","starter":"","tests":"x"}}));
+    assert_eq!(more,json!({"added_questions":1,"total_questions":2,"exercise":"kept existing"}));
+    let l=&app.load(id).unwrap()["phases"][0]["lessons"][0];
+    assert_eq!(l["practice"]["from"],1);assert_eq!(l["practice"]["exercise"]["title"],"t");
+    assert_eq!(call("write_practice",json!({"id":id,"lesson":"1.1","quiz":[q("Q2")]}))["isError"],true);
+    assert_eq!(call("write_practice",json!({"id":id,"lesson":"1.2","quiz":[q("Q3")]}))["exercise"],"none");
+    assert_eq!(call("write_practice",json!({"id":id,"lesson":"1.3","quiz":[q("Q4")]}))["isError"],true);
 }
 
 #[test]
@@ -1846,13 +1875,52 @@ fn charts_are_cleaned() {
         {"title":"Break-even","kind":"line","x":"Units","y":"£","labels":["0","100","200"],
          "series":[{"name":"Revenue","values":[0,2500,5000]},{"name":"Short","values":[1]},{"name":"Bad","values":[1,"x",3]}],"note":"n"},
         {"title":"One point","labels":["a"],"series":[{"name":"s","values":[1]}]},
-        {"title":"Kind falls back","kind":"pie","labels":["a","b"],"series":[{"name":"s","values":[1.5,2]}]},
+        {"title":"Kind falls back","kind":"pie","labels":["a","b"],"series":[{"name":"s","role":"guess","as":"dots","color":"#f00","values":[1.5,2]}],
+         "highlight":[{"series":0,"index":1,"color":"bad"},{"series":0,"index":9,"color":"bad"},{"series":0,"index":0,"color":"pink"}],"compare":"budget"},
         "not a chart"
     ]));
     assert_eq!(c.len(), 2);
-    assert_eq!(c[0]["series"], json!([{"name":"Revenue","values":[0.0,2500.0,5000.0]}]));
-    assert_eq!(c[1]["kind"], "line");
+    assert_eq!(c[0]["series"], json!([{"name":"Revenue","role":"actual","as":"bar","color":"","values":[0.0,2500.0,5000.0]}]));
+    assert_eq!((c[1]["kind"].as_str(), c[1]["compare"].as_str()), (Some("bar"), Some("")));
+    assert_eq!(c[1]["series"][0]["color"], "");
+    assert_eq!(c[1]["highlight"], json!([{"series":0,"index":1,"color":"bad"}]));
+    assert_eq!((c[1]["points"].clone(), c[1]["links"].clone()), (json!([]), json!([])));
     assert!(clean_charts(&json!(null)).is_empty());
+    assert!(c[0].get("model").is_none());
+    // A waterfall keeps one series.
+    let w = clean_charts(&json!([{"kind":"waterfall","labels":["a","b"],"series":[{"name":"x","values":[1,2]},{"name":"y","values":[1,2]}]}]));
+    assert_eq!(w[0]["series"].as_array().map(Vec::len), Some(1));
+}
+#[test]
+fn point_and_flow_charts_are_cleaned() {
+    let one = |c: Value| clean_charts(&json!([c])).first().cloned();
+    let g = one(json!({"kind":"gantt","points":[{"label":"Design","group":"A","start":0,"end":3},{"label":"Back","start":5,"end":2},{"label":"","start":0,"end":1},{"label":"Nan","start":"x","end":1}]})).unwrap();
+    assert_eq!(g["points"].as_array().map(Vec::len), Some(1));
+    assert_eq!((g["points"][0]["start"].as_f64(), g["points"][0]["value"].is_null()), (Some(0.0), true));
+    assert!(one(json!({"kind":"bullet","points":[{"label":"Sales","target":5}]})).is_none());
+    assert_eq!(one(json!({"kind":"scatter","points":[{"x":1,"y":2},{"x":1}]})).unwrap()["points"].as_array().map(Vec::len), Some(1));
+    let s = one(json!({"kind":"sankey","links":[{"from":"Sales","to":"Profit","value":4},{"from":"Sales","to":"Costs","value":6},{"from":"a","to":"a","value":1},{"from":"a","to":"b","value":-1}]})).unwrap();
+    assert_eq!(s["links"].as_array().map(Vec::len), Some(2));
+    assert!(one(json!({"kind":"sankey","links":[{"from":"a","to":"b","value":1},{"from":"b","to":"c","value":1},{"from":"c","to":"a","value":1}]})).is_none());
+    assert!(one(json!({"kind":"treemap","points":[{"label":"x","value":0}]})).is_none());
+}
+#[test]
+fn chart_models_are_cleaned() {
+    let chart = |model: Value| clean_charts(&json!([{"labels":["0","100"],"series":[{"name":"Profit","values":[-2400,-1000]}],"model":model}]))[0].clone();
+    let m = chart(json!({"inputs":[{"name":"price","label":"Price (£)","min":1,"max":6,"step":0.1,"value":9},
+            {"name":"price","min":0,"max":1,"step":1,"value":0},{"name":"bad name","min":0,"max":1,"step":1,"value":0},{"name":"cups","min":5,"max":1,"step":1,"value":2}],
+        "x":"cups","from":0,"to":3000,"lines":[{"name":"Profit","formula":"(price - 1.1) * cups - 2400"},{"name":"Evil","formula":"alert('x')"}],"mark":"Break-even",
+        "at":"price","gap":"Margin",
+        "predict":{"question":"Raise the price?","set":[{"name":"price","value":3.4},{"name":"nope","value":1}],"outcome":"price * 30","label":"£","expect":"sideways","working":"w"}}))["model"].clone();
+    assert_eq!((m["at"].as_str(), m["gap"].as_str()), (Some("price"), Some("Margin")));
+    assert_eq!((m["predict"]["expect"].as_str(), m["predict"]["working"].as_str()), (Some(""), Some("w")));
+    assert_eq!(chart(json!({"inputs":[{"name":"a","min":0,"max":1,"step":1,"value":0}],"x":"x","from":0,"to":1,"lines":[{"name":"a","formula":"x"}],"at":"x"}))["model"]["at"], "");
+    assert_eq!(m["inputs"], json!([{"name":"price","label":"Price (£)","min":1.0,"max":6.0,"step":0.1,"value":6.0}]));
+    assert_eq!(m["lines"], json!([{"name":"Profit","formula":"(price - 1.1) * cups - 2400"}]));
+    assert_eq!(m["predict"]["set"], json!([{"name":"price","value":3.4}]));
+    assert!(chart(json!({"inputs":[],"x":"x","from":0,"to":1,"lines":[{"name":"a","formula":"x"}]})).get("model").is_none());
+    assert!(chart(json!({"inputs":[{"name":"a","min":0,"max":1,"step":1,"value":0}],"x":"x","from":1,"to":1,"lines":[{"name":"a","formula":"x"}]})).get("model").is_none());
+    assert!(chart(json!({"inputs":[{"name":"a","min":0,"max":1,"step":1,"value":0}],"x":"x","from":0,"to":1,"lines":[{"name":"a","formula":"x"}],"predict":{"question":"q","set":[],"outcome":"a","label":""}}))["model"]["predict"].is_null());
 }
 
 // Smoke run against the real AI and real yt-dlp. It spends real requests, so it is ignored by default:
@@ -2450,6 +2518,13 @@ fn daily_goal_streak_progress_cards_and_library_stamp() {
     assert_eq!(r("POST", &format!("api/courses/{cid}/cards"), json!({"lesson":"1.1"})).0, 400);
     // A project check needs a connected folder.
     assert_eq!(r("POST", &format!("api/courses/{cid}/check"), json!({"lesson":"1.1"})).0, 400);
+    // A design file the app cannot read, or one that is not base64, is refused before any AI is reached.
+    let design = |name: &str, data: &str| r("POST", &format!("api/courses/{cid}/design"), json!({"lesson":"1.1","name":name,"data":data}));
+    let e = design("notes.txt", "aGVsbG8="); assert!(e.1["error"].as_str().unwrap_or("").contains(".kicad_pcb"), "{e:?}");
+    assert_eq!(design("a.stl", "!!").0, 400);
+    if std::path::Path::new("/usr/bin/python3").exists() {
+        assert_eq!(r("POST", "api/trace", json!({"code":"print(1)"})).1["output"], "1\n");
+    }
     // Only a program the roadmap's list names can be installed.
     assert_eq!(r("POST", &format!("api/courses/{cid}/setup"), json!({"install":"sh"})).0, 404);
     let off = r("GET", &format!("api/courses/{cid}/offline"), json!({})).1;
@@ -2491,14 +2566,18 @@ fn learner_walkthrough_uses_the_current_learner_and_cites_visible_steps() {
     let ai = FakeAI::new();
     app.write_config(&json!({"base":ai.base,"model":"m","key":"sk-test"})).unwrap();
     let course = json!({"id":"123456789abc","prompt":"Give a speech","level":"First talk; ten minutes a day",
-        "title":"Public speaking","needs":[{"name":"Microphone"}],"phases":[{"title":"Practice","lessons":[
-            {"id":"1.1","title":"Opening","tasks":["Record an opening line"],"done":["Hear the first word"]},
-            {"id":"1.2","title":"Rehearsal","stub":true,"goal":"Try a longer talk"}]}],
+        "title":"Public speaking","needs":[{"name":"Microphone","stage":2}],"stages":[{"title":"Writing"},{"title":"Delivery"}],
+        "phases":[{"title":"Plan","lessons":[{"id":"1.1","title":"Opening","tasks":["Write an opening line"]}]},
+            {"title":"Practice","stage":1,"lessons":[{"id":"2.1","title":"Sound check","tasks":["Record an opening line"],"done":["Hear the first word"]}]},
+            {"title":"On stage","lessons":[{"id":"3.1","title":"Rehearsal","stub":true,"goal":"Try a longer talk"}]}],
         "state":{"checks":{},"notes":{"1.1":"private note"},"done":{},"quiz":{"1.1":{"score":1,"total":3}}}});
     app.save(&course).unwrap();
     let run = |extra: &str| app.route("POST","api/courses/123456789abc/walkthrough",&json!({"additional":extra}));
     let report = run("Shared rehearsal space").unwrap();
     let request = string(&ai.last()["messages"][1]["content"]);
+    let brief: Value = serde_json::from_str(request.lines().next().unwrap()).unwrap();
+    let stages: Vec<_> = list(&brief["phases"]).iter().map(|phase| phase["stage"].as_u64().unwrap()).collect();
+    assert_eq!(stages, [1, 2, 2]);
     for fact in ["First talk; ten minutes a day","Shared rehearsal space","Record an opening line","Hear the first word","Microphone","\"outline_only\":true","\"score\":1"] {
         assert!(request.contains(fact), "{request}");
     }
@@ -2581,4 +2660,209 @@ fn a_key_never_follows_to_another_service() {
     app.save_config(&json!({"base":"claude","model":"default"})).unwrap();
     app.save_config(&json!({"base":"https://api.deepseek.com/v1","model":"m"})).unwrap();
     assert_eq!(app.config()["key"], "sk-deep", "a service used before gets its own key back");
+}
+
+#[test]
+fn visuals_are_cleaned() {
+    let diagram = clean_visual(&json!({"kind":"flowchart","title":"Login","nodes":[{"id":"a","label":"Start","shape":"round"},{"id":"a","label":"dup"},{"id":"b","label":"Ok?","shape":"hexagon"}],
+        "edges":[{"from":"a","to":"b","label":""},{"from":"a","to":"ghost","label":"x"}]})).unwrap();
+    assert_eq!(list(&diagram["nodes"]).len(), 2);
+    assert_eq!(diagram["nodes"][1]["shape"], "box");
+    assert_eq!(list(&diagram["edges"]).len(), 1);
+    assert!(clean_visual(&json!({"kind":"flowchart","nodes":[]})).is_none());
+    assert!(clean_visual(&json!({"kind":"pie","nodes":[{"id":"a"}]})).is_none());
+    let player = clean_visual(&json!({"kind":"array","frames":[{"note":"start","nodes":[{"id":"x","label":"3"},{"id":"y","label":"1"}],
+        "marks":[{"id":"x","color":"warn"},{"id":"x","color":""},{"id":"z","color":"bad"}],"pointers":[{"name":"i","at":"y"},{"name":"j","at":"q"}]},{"note":"empty","nodes":[]}]})).unwrap();
+    assert_eq!(list(&player["frames"]).len(), 2);
+    assert_eq!(list(&player["frames"][0]["marks"]).len(), 1);
+    assert_eq!(list(&player["frames"][0]["pointers"]).len(), 1);
+    assert!(clean_visual(&json!({"kind":"stack","frames":[{"nodes":[]}]})).is_none());
+    let trace = clean_visual(&json!({"kind":"trace","code":"x = 1\nprint(x)\n","notes":[{"line":2,"note":"prints"},{"line":9,"note":"no such line"}],
+        "run":{"steps":[{"line":1,"stack":["main"],"vars":[["x","1"],["bad"]],"out":0}],"output":"1\n","error":"","truncated":false}})).unwrap();
+    assert_eq!(list(&trace["notes"]).len(), 1);
+    assert_eq!(list(&trace["run"]["steps"][0]["vars"]).len(), 1);
+    // The tutor's visuals are re-cleaned with its charts.
+    assert_eq!(clean_charts(&json!([trace.clone()]))[0]["kind"], "trace");
+    assert_eq!(clean_lesson(&json!({"title":"T","visuals":[diagram, player, trace]}), "1.1", &[])["visuals"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_python_stub_is_skipped_for_the_real_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let (stubs, real) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Like the Microsoft Store stub: named python3, first on PATH, never runs Python.
+    let script = |dir: &std::path::Path, name: &str, body: &str| {
+        let p = dir.join(name);
+        fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    script(stubs.path(), "python3", "echo 'Python was not found'; exit 9009");
+    let python = script(real.path(), "python", "echo 'Python 3.12.1'");
+    let dirs = [stubs.path().to_path_buf(), real.path().to_path_buf()];
+    assert_eq!(crate::exercise::local_program("python3", &dirs), Some(python));
+    assert_eq!(crate::exercise::local_program("node", &dirs), None);
+    script(real.path(), "node", "");
+    assert_eq!(crate::exercise::local_program("node", &dirs), Some(real.path().join("node")));
+}
+
+#[test]
+fn python_is_traced_by_running_it() {
+    if !std::path::Path::new("/usr/bin/python3").exists() {
+        return;
+    }
+    let r = crate::exercise::trace_python("def double(n):\n    return n * 2\nx = double(3)\nprint(x)\ny = 1 / 0\n").unwrap();
+    let steps = list(&r["steps"]);
+    assert!(steps.iter().any(|s| s["stack"] == json!(["main", "double"]) && s["vars"] == json!([["n", "3"]])));
+    assert!(steps.iter().any(|s| s["ret"] == "6"));
+    assert_eq!(r["output"], "6\n");
+    assert_eq!(r["error"], "ZeroDivisionError: division by zero");
+    assert_eq!(r["error_line"], 5);
+    let r = crate::exercise::trace_python("while True:\n    pass\n").unwrap();
+    assert_eq!(r["truncated"], true);
+    assert_eq!(crate::exercise::trace_python("def (:\n").unwrap()["error_line"], 1);
+}
+
+fn facts(d: &Value) -> String {
+    list(&d["facts"]).iter().map(|f| format!("{}: {}", text(&f["label"]), text(&f["value"]))).collect::<Vec<_>>().join("\n")
+}
+#[test]
+fn kicad_files_are_read() {
+    let pcb = r#"(kicad_pcb (version 20240108) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
+  (net 0 "") (net 1 "GND") (net 2 "+5V") (net 3 "SIG")
+  (footprint "Resistor_SMD:R_0603" (layer "F.Cu") (property "Reference" "R1") (property "Value" "10k")
+    (pad "1" smd rect (size 0.8 0.9) (net 1 "GND")) (pad "2" smd rect (size 0.8 0.9) (net 3 "SIG")))
+  (footprint "Resistor_SMD:R_0603" (layer "B.Cu") (property "Reference" "R1") (property "Value" "~")
+    (pad "1" smd rect (size 0.8 0.9) (net 1 "GND")) (pad "2" smd rect (size 0.8 0.9) (net 3 "SIG")))
+  (gr_rect (start 0 0) (end 50 30) (layer "Edge.Cuts"))
+  (segment (start 1 1) (end 2 2) (width 0.2) (layer "F.Cu") (net 1))
+  (via (at 3 3) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1)))"#;
+    let d = crate::cad::read_design("board.kicad_pcb", pcb.as_bytes()).unwrap();
+    let f = facts(&d);
+    assert!(f.contains("Board size: 50 mm × 30 mm"), "{f}");
+    assert!(f.contains("Copper layers: 2 (F.Cu, B.Cu)"));
+    assert!(f.contains("Footprints: 2 (1 on top, 1 on bottom)"));
+    assert!(f.contains("Narrowest track on power nets: GND 0.2 mm"));
+    assert!(f.contains("Vias: 1; smallest 0.6 mm with 0.3 mm drill"));
+    let p = d["problems"].to_string();
+    assert!(p.contains("Duplicate references: R1") && p.contains("no track, via or zone at all: SIG"), "{p}");
+    assert!(!p.contains("Edge.Cuts"));
+    let sch = r##"(kicad_sch (version 20231120)
+  (lib_symbols (symbol "Device:R"))
+  (symbol (lib_id "Device:R") (unit 1) (property "Reference" "R1") (property "Value" "10k") (property "Footprint" ""))
+  (symbol (lib_id "Device:R") (unit 1) (property "Reference" "R?") (property "Value" "1k") (property "Footprint" "R_0603"))
+  (symbol (lib_id "power:GND") (property "Reference" "#PWR01") (property "Value" "GND"))
+  (wire (pts (xy 0 0) (xy 1 0))) (global_label "SDA" (at 0 0 0)))"##;
+    let d = crate::cad::read_design("a.kicad_sch", sch.as_bytes()).unwrap();
+    let f = facts(&d);
+    assert!(f.contains("Parts: 2 (Device:R ×2)") && f.contains("Power symbols: GND ×1") && f.contains("1 global (SDA)"), "{f}");
+    let p = d["problems"].to_string();
+    assert!(p.contains("not annotated") && p.contains("no footprint") && p.contains("R1"), "{p}");
+    assert!(crate::cad::read_design("x.kicad_pcb", b"(kicad_sch)").is_err());
+}
+#[test]
+fn meshes_are_checked() {
+    // A closed tetrahedron, as text.
+    let v = [[0., 0., 0.], [10., 0., 0.], [0., 10., 0.], [0., 0., 10.]];
+    let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    let ascii = |fs: &[[usize; 3]]| {
+        let mut s = String::from("solid t\n");
+        for f in fs {
+            s += "facet normal 0 0 0\nouter loop\n";
+            for i in f { s += &format!("vertex {} {} {}\n", v[*i][0], v[*i][1], v[*i][2]); }
+            s += "endloop\nendfacet\n";
+        }
+        s + "endsolid t\n"
+    };
+    let d = crate::cad::read_design("t.stl", ascii(&faces).as_bytes()).unwrap();
+    let f = facts(&d);
+    assert!(f.contains("Size (STL has no units; read as mm): 10 mm × 10 mm × 10 mm") && f.contains("Volume: 0.17 cm³") && f.contains("Open edges: 0"), "{f}");
+    assert_eq!(d["problems"], json!([]));
+    // One face missing leaves 3 open edges; one flipped face disagrees with its 3 neighbours.
+    let d = crate::cad::read_design("t.stl", ascii(&faces[..3]).as_bytes()).unwrap();
+    assert!(d["problems"][0].as_str().unwrap().contains("3 open edges"));
+    let d = crate::cad::read_design("t.stl", ascii(&[faces[0], faces[1], faces[2], [1, 3, 2]]).as_bytes()).unwrap();
+    assert!(d["problems"].to_string().contains("3 edges join faces"));
+    // The same mesh as binary STL.
+    let mut b = vec![0u8; 80];
+    b.extend((faces.len() as u32).to_le_bytes());
+    for f in faces {
+        b.extend([0u8; 12]);
+        for i in f { for c in v[i] { b.extend((c as f32).to_le_bytes()); } }
+        b.extend([0u8; 2]);
+    }
+    let d = crate::cad::read_design("t.STL", &b).unwrap();
+    assert_eq!(d["format"], "STL mesh (binary)");
+    assert!(facts(&d).contains("Triangles: 4"));
+}
+#[test]
+fn freecad_dxf_and_fab_files_are_read() {
+    let doc = r#"<Document><Objects count="2"><Object type="PartDesign::Pad" name="Pad"/><Object type="Sketcher::SketchObject" name="Sketch"/><Object type="Spreadsheet::Sheet" name="Sheet"/></Objects>
+<ObjectData><Object name="Pad"><Properties><Property name="Label" type="App::PropertyString"><String value="Base &amp; plate"/></Property>
+<Property name="Length" type="App::PropertyLength"><Float value="12.5"/></Property><Property name="Refine" type="App::PropertyBool"><Bool value="false"/></Property></Properties>
+<ExpressionEngine count="1"><Expression path="Length" expression="Sheet.depth"/></ExpressionEngine></Object>
+<Object name="Sketch"><Properties><Property name="Constraints" type="Sketcher::PropertyConstraintList"><ConstraintList count="0"/></Property><Property name="Geometry" type="Part::PropertyGeometryList"><GeometryList count="4"/></Property></Properties></Object>
+<Object name="Sheet"><Properties><Property name="cells" type="Spreadsheet::PropertySheet"><Cells><Cell address="A1" content="12.5" alias="depth"/></Cells></Property></Properties></Object></ObjectData></Document>"#;
+    let mut zipped = std::io::Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut zipped);
+        z.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        z.write_all(doc.as_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+    let d = crate::cad::read_design("part.FCStd", zipped.get_ref()).unwrap();
+    let f = facts(&d);
+    assert!(f.contains("Feature: Base & plate (Pad): Length=12.5") && !f.contains("Refine"), "{f}");
+    assert!(f.contains("Base & plate.Length = Sheet.depth") && f.contains("depth = 12.5") && f.contains("4 shapes, 0 constraints"), "{f}");
+    assert!(d["problems"][0].as_str().unwrap().contains("Sketch"));
+
+    let dxf = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nCUT\n10\n0\n20\n0\n11\n100\n21\n0\n0\nLINE\n8\nCUT\n10\n100\n20\n0\n11\n0\n21\n0\n0\nLWPOLYLINE\n8\n0\n70\n0\n10\n0\n20\n50\n10\n10\n20\n50\n0\nENDSEC\n0\nEOF\n";
+    let d = crate::cad::read_design("a.dxf", dxf.as_bytes()).unwrap();
+    let f = facts(&d);
+    assert!(f.contains("Units: mm") && f.contains("Drawing extents: 100.000 × 50.000 mm") && f.contains("LINE ×2") && f.contains("Open polylines: 1"), "{f}");
+    assert!(d["problems"][0].as_str().unwrap().contains("1 lines lie exactly on top"));
+
+    let top = "G04 test*\n%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.250000*%\nD10*\nX0Y0D02*\nX10000000Y5000000D01*\nM02*\n";
+    let edge = "%TF.FileFunction,Profile,NP*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD11C,0.1*%\nD11*\nX0Y0D02*\nX40000000Y0D01*\nX40000000Y20000000D01*\nM02*\n";
+    let drl = "M48\nMETRIC\nT1C0.300\nT2C1.000\n%\nT1\nX1.0Y1.0\nX2.0Y2.0\nT2\nX3.0Y3.0\nM30\n";
+    let mut zipped = std::io::Cursor::new(Vec::new());
+    {
+        let mut z = zip::ZipWriter::new(&mut zipped);
+        for (n, s) in [("b-F_Cu.gbr", top), ("b-Edge_Cuts.gbr", edge), ("b.drl", drl), ("readme.txt", "hi")] {
+            z.start_file(n, zip::write::SimpleFileOptions::default()).unwrap();
+            z.write_all(s.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+    }
+    let d = crate::cad::read_design("fab.zip", zipped.get_ref()).unwrap();
+    let f = facts(&d);
+    assert!(f.contains("Board size (from the outline): 40 mm × 20 mm") && f.contains("Holes: 3 in 2 sizes") && f.contains("0.3 mm ×2") && f.contains("Other files skipped: 1"), "{f}");
+    assert!(f.contains("Smallest copper aperture (thinnest line or pad): 0.25 mm"), "{f}");
+    assert!(d["problems"].to_string().contains("No solder mask"));
+    assert!(crate::cad::read_design("notes.txt", b"hello").is_err());
+}
+
+#[test]
+fn telemetry_keeps_the_install_id_and_logs_crashes_without_the_home_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = isolated_app(tmp.path());
+    // Tests are built without the PostHog key, so nothing is sent.
+    assert!(!app.telemetry_on());
+    let home = tmp.path().to_string_lossy().into_owned();
+    app.crash("panic", &format!("failed at {home}/x.rs"), "frame", false);
+    let log = fs::read_to_string(app.data.join("crash.log")).unwrap();
+    assert!(log.contains("failed at ~/x.rs") && !log.contains(&home));
+    assert_eq!(crate::telemetry::category(&json!("Biology")), "Biology");
+    assert_eq!(crate::telemetry::category(&json!("My secret plan")), "Other");
+    // Made once and kept; only its hash is sent.
+    let id = app.install_id();
+    assert_eq!(id.len(), 64);
+    assert_eq!(app.install_id(), id);
+    assert_ne!(fs::read_to_string(app.data.join("install-id")).unwrap(), id);
+    let c = json!({"id":"abcdef012345","category":"Music","created":app.today() - 3,"title":"PRIVATE","phases":[{"lessons":[{"id":"1.1"},{"id":"1.2"}]}],"state":{"done":{"1.1":true}}});
+    app.log_time(90, "abcdef012345");
+    let p = app.progress(&c);
+    assert_eq!(p, json!({"category":"Music","lessons":2,"done":1,"percent":50,"completed":false,"hours":0.0,"days":3,"project":false}));
 }

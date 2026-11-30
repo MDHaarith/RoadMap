@@ -237,7 +237,7 @@ impl App {
         Ok(format!("{cid}.chat.json"))
     }
     // The client sends the whole conversation each time, so the saved copy is replaced.
-    pub(crate) fn save_chat(&self, cid: &str, lid: &str, msgs: &[Value], answer: &str, steps: &[String]) {
+    pub(crate) fn save_chat(&self, cid: &str, lid: &str, msgs: &[Value], answer: &str, steps: &[String], charts: &[Value]) {
         let Ok(name) = self.chat_file(cid) else {
             return;
         };
@@ -250,6 +250,9 @@ impl App {
         ms.push(json!({"role":"assistant","content":answer}));
         if !steps.is_empty() {
             ms.last_mut().unwrap()["steps"] = json!(steps);
+        }
+        if !charts.is_empty() {
+            ms.last_mut().unwrap()["charts"] = json!(charts);
         }
         let start = ms.len().saturating_sub(40);
         all[cap(lid, 20)] = json!(&ms[start..]);
@@ -556,7 +559,7 @@ impl App {
         } else {
             phases[0]["lessons"][0]["id"].clone()
         };
-        let mut c = json!({"id":random_hex(6)?,"prompt":cap(&string(&d["prompt"]),2000),"level":cap(&string(&d["level"]),3000),"folder":null,"title":cap(&if truth(&d["title"]){text(&d["title"])}else{"Imported roadmap".into()},200),"summary":cap(&string(&d["summary"]),600),"phases":phases,"state":state});
+        let mut c = json!({"id":random_hex(6)?,"prompt":cap(&string(&d["prompt"]),2000),"level":cap(&string(&d["level"]),3000),"folder":null,"title":cap(&if truth(&d["title"]){text(&d["title"])}else{"Imported roadmap".into()},200),"summary":cap(&string(&d["summary"]),600),"category":crate::telemetry::category(&d["category"]),"created":d["created"].as_i64().unwrap_or(self.today()),"phases":phases,"state":state});
         if let Some(plan) = d.get("blueprint") { c["blueprint"] = crate::ai::clean_blueprint(plan)?; }
         if let Ok(report) = serde_json::from_value::<crate::ai::Walkthrough>(d["walkthrough"].clone()) {
             c["walkthrough"] = json!(report);

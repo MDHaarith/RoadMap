@@ -12,6 +12,8 @@ fn cleaned(l: &Value, id: &str) -> Value {
     let mut x = clean_lesson(l, id, &[]);
     if list(&x["tasks"]).is_empty() || list(&x["done"]).is_empty() {
         x["stub"] = json!(true);
+    } else if l["practice"].is_object() {
+        x["practice"] = crate::exercise::clean_practice(&l["practice"], 200);
     }
     x
 }
@@ -68,7 +70,7 @@ fn tool(app: &App, name: &str, a: &Value) -> Result<Value> {
                     let id = format!("{n}.{}", ls.len() + 1);
                     let x = cleaned(l, &id);
                     for k in [
-                        "title", "goal", "concepts", "tasks", "done", "query", "lookups", "warn", "charts",
+                        "title", "goal", "concepts", "tasks", "done", "query", "lookups", "warn", "charts", "visuals", "practice",
                     ] {
                         if !l[k].is_null() && l[k] != x[k] {
                             changes.push(format!("Lesson {id}: cleaned or shortened {k}"));
@@ -128,6 +130,7 @@ fn tool(app: &App, name: &str, a: &Value) -> Result<Value> {
                     }
                 }
             }
+            app.track("roadmap_created", json!({"source":"mcp","category":c["category"],"lessons":lessons(&c).count()}));
             let ls = lessons(&c).collect::<Vec<_>>();
             Ok(
                 json!({"id":c["id"],"stages":list(&c["stages"]).len(),"phases":list(&c["phases"]).len(),"written":ls.iter().filter(|l|l["stub"]!=true).count(),"outline":ls.iter().filter(|l|l["stub"]==true).count(),"changes":changes}),
@@ -183,6 +186,49 @@ fn tool(app: &App, name: &str, a: &Value) -> Result<Value> {
             app.save(&c)?;
             Ok(json!({"written":written,"skipped":skipped}))
         }
+        "write_practice" => {
+            let id = required(a, "id")?;
+            let lid = required(a, "lesson")?;
+            let new = crate::exercise::clean_practice(a, 200);
+            let _guard = app.guard();
+            let mut c = app.load(id)?;
+            let l = lesson_mut(&mut c, lid)?;
+            if l["stub"] == true {
+                return Err(Error::bad("Write this outline lesson with write_lessons first"));
+            }
+            // Adds to the bank and never replaces it, as the app's "New questions" does, so review dates,
+            // the mistakes notebook and the learner's exercise code stay valid.
+            let mut pr = l["practice"].clone();
+            if !pr.is_object() {
+                pr = json!({"quiz":[],"exercise":null});
+            }
+            let mut quiz = list(&pr["quiz"]).to_vec();
+            let from = quiz.len();
+            for q in list(&new["quiz"]) {
+                if quiz.len() < 200 && !quiz.iter().any(|o| o["q"] == q["q"]) {
+                    quiz.push(q.clone());
+                }
+            }
+            let added = quiz.len() - from;
+            let exercise = if truth(&pr["exercise"]) { "kept existing" } else if truth(&new["exercise"]) { "added" } else { "none" };
+            let recall = !truth(&pr["recall"]) && truth(&new["recall"]);
+            if added == 0 && exercise != "added" && !recall {
+                return Err(Error::bad("Nothing new: no valid new question, recall or exercise"));
+            }
+            if added > 0 && from > 0 {
+                pr["from"] = json!(from);
+            }
+            if exercise == "added" {
+                pr["exercise"] = new["exercise"].clone();
+            }
+            if recall {
+                pr["recall"] = new["recall"].clone();
+            }
+            pr["quiz"] = json!(quiz);
+            l["practice"] = pr;
+            app.save(&c)?;
+            Ok(json!({"added_questions":added,"total_questions":from + added,"exercise":exercise}))
+        }
         "get_roadmap" | "get_progress" => {
             let c = app.load(required(a, "id")?)?;
             if name == "get_progress" {
@@ -205,8 +251,9 @@ fn tools() -> Value {
     let specs=[
         ("list_roadmaps","List saved roadmaps with id, title, summary, done/total lesson counts and next lesson.",json!({}),vec![]),
         ("get_roadmap","Read an outline without learner state, or one full lesson. id is the 12-hex roadmap id; lesson is an optional 1-based phase.lesson id.",json!({"id":{"type":"string"},"lesson":{"type":"string"}}),vec!["id"]),
-        ("create_roadmap","Create a learning-by-doing roadmap. Give title, summary, prompt (learner request), level, phases or stages containing phases, optional needs. Build toward a concrete goal; scaffold from learner level, give actionable tasks and observable done checks, no answers. Limits: 12 stages, 60 phases, 40 lessons/phase; title 200, summary/goal/blurb/warn 600, prompt 2000, level 3000 chars; concepts/tasks/done 8 entries, lookups 4. Lessons without tasks or done become outlines. IDs and empty progress are assigned. Returns id, counts and cleaning changes.",json!({"roadmap":{"type":"object","description":"Course with title, summary, prompt, level, phases [{title,blurb,lessons:[{title,goal,concepts,tasks,done,query,lookups,warn,charts}]}] or stages [{title,blurb,phases}], optional needs [{name,kind,command,why}]. String arrays contain strings. query is a YouTube search; charts is an optional list of up to 3 graphs drawn on the lesson page, each {title,kind:\"line\"|\"bar\",x,y,labels:[2-24 strings],series:[{name,values:[one number per label]}] (1-4 series),note}; needs.command is a bare executable name, never shell code."}}),vec!["roadmap"]),
-        ("write_lessons","Fill only outline lessons. id is roadmap id; lessons are full lesson objects {id,title,goal,concepts,tasks,done,query,lookups,warn,charts} where id is the existing phase.lesson id from get_roadmap (for example 3.2); title and goal may be left out to keep the outline's. Same cleaning limits as create_roadmap. Completed/written lessons are skipped; missing tasks/done remain outlines. Returns written IDs and skipped IDs with reasons.",json!({"id":{"type":"string"},"lessons":{"type":"array","items":{"type":"object"}}}),vec!["id","lessons"]),
+        ("create_roadmap","Create a learning-by-doing roadmap. Give title, summary, category, prompt (learner request), level, phases or stages containing phases, optional needs. Build toward a concrete goal; scaffold from learner level, give actionable tasks and observable done checks, no answers. Limits: 12 stages, 60 phases, 40 lessons/phase; title 200, summary/goal/blurb/warn 600, prompt 2000, level 3000 chars; tasks 15 entries, concepts/done 8, lookups 4. Lessons without tasks or done become outlines. IDs and empty progress are assigned. Returns id, counts and cleaning changes.",json!({"roadmap":{"type":"object","description":"Course with title, summary, category (one of Languages|Programming|Data & AI|Engineering|Electronics|Mathematics|Physics|Chemistry|Biology|Medicine & Health|Business|Finance|Design & Art|Music|Writing|Cooking|Sports & Fitness|Crafts & Trades|Other), prompt, level, phases [{title,blurb,lessons:[{title,goal,concepts,tasks,done,query,lookups,warn,charts}]}] or stages [{title,blurb,phases}], optional needs [{name,kind,command,why,stage}]. For a staged course, needs.stage is the first stage that uses the item, counting from 1. String arrays contain strings. query is a YouTube search; charts is an optional list of up to 3 graphs drawn on the lesson page, each {title,kind,x,y,unit,labels,series:[{name,role,as,color,values}],points,links,highlight:[{series,index,color}],compare,note,model}: the app draws it, you give only data. kind is line|area|bar|hbar|stacked|combo|waterfall|funnel|donut|kpi (labels: 2-24 strings, series: 1-6, each one number per label; waterfall/funnel/donut one series) or bullet|scatter|heatmap|treemap|gantt|candlestick (points [{label,group,x,y,size,value,target,low,high,open,close,start,end}], unused fields null, at most 60) or sankey (links [{from,to,value}], no cycle); role is actual|plan|forecast|previous|other, as is bar|line|area, color is empty or accent|ink|good|bad|warn|muted|c1-c6 (empty colours by meaning), compare is empty or plan|previous|forecast, where model is null or a slider version {inputs:[{name,label,min,max,step,value}] (1-5),x,from,to,lines:[{name,formula}] (one per series; formulas use inputs, x, numbers, + - * / ^, brackets, min max abs round sqrt),mark (label where the first two lines cross, or the only line crosses zero),at (input name marking the current x, or empty),gap (label for mark-to-at distance, or empty),predict:null or {question,set:[{name,value}],outcome (formula of inputs),label,expect:up|down|same,working (why, shown after the learner explains)}}; visuals is an optional list of up to 2 diagrams, players or traces, each {title,kind,nodes:[{id,label,group,shape,fields}],edges:[{from,to,label}],frames:[{note,nodes:[{id,label}],edges,marks:[{id,color}],pointers:[{name,at}]}],code,notes:[{line,note}],note}: kind flowchart|sequence|class|er|state|architecture uses nodes and edges (shape box|round|diamond|cylinder|circle; group boxes nodes; fields lists attributes), array|list|tree|graph|stack|queue|hashmap uses 2-30 frames, each the whole structure with stable node ids, trace is a short Python program in code that the app runs and steps through, with notes on lines; practice is optional {quiz:[{q,options,answer,why}],recall:[str],exercise:null or {lang,title,prompt,starter,tests}}: quiz is about 5 multiple-choice questions, 4 options each, answer the 0-based index of the one correct option, why explains it; recall is one open question per concept, asked days later; exercise only for programming lessons, lang python|javascript|bash|ruby|php|lua|perl|r|c|cpp|rust|go|java, one file, standard library, no network or input; the app saves starter as main.<ext> and tests as test.<ext> in one folder and runs the tests file (python: test.py does import main), which prints each failing case and exits 1; full rules are in part D of the write_roadmap prompt; needs.command is a bare executable name, never shell code."}}),vec!["roadmap"]),
+        ("write_practice","Add a quiz, recall questions and a code exercise to a written lesson. id is roadmap id, lesson the phase.lesson id. New questions join the lesson's bank (duplicates skipped, 200 max); an existing exercise or recall list is kept so the learner's saved code stays valid. Returns added and total question counts and whether the exercise was added. Format: see practice in create_roadmap.",json!({"id":{"type":"string"},"lesson":{"type":"string"},"quiz":{"type":"array","items":{"type":"object"}},"recall":{"type":"array","items":{"type":"string"}},"exercise":{"type":["object","null"]}}),vec!["id","lesson"]),
+        ("write_lessons","Fill only outline lessons. id is roadmap id; lessons are full lesson objects {id,title,goal,concepts,tasks,done,query,lookups,warn,charts,visuals,practice} where id is the existing phase.lesson id from get_roadmap (for example 3.2); title and goal may be left out to keep the outline's. Same cleaning limits as create_roadmap. Completed/written lessons are skipped; missing tasks/done remain outlines. Returns written IDs and skipped IDs with reasons.",json!({"id":{"type":"string"},"lessons":{"type":"array","items":{"type":"object"}}}),vec!["id","lessons"]),
         ("get_progress","Read completed flags, quiz scores, exercise test results and recorded mistakes for roadmap id. Excludes notes and tutor chats.",json!({"id":{"type":"string"}}),vec!["id"]),
         ("add_idea","Append nonempty text to idea notes. Maximum 200 notes, 4000 characters per note (longer text shortened). Returns notes; full collection is an error.",json!({"text":{"type":"string"}}),vec!["text"]),
         ("search","Search all words of query across roadmap lessons, learner notes, tutor chats and ideas. Returns the app search result objects.",json!({"query":{"type":"string"}}),vec!["query"]),
@@ -251,7 +298,26 @@ fn dispatch(app: &App, m: &Value) -> std::result::Result<Value, i32> {
             if !["sprint", "month", "deep", "mastery"].contains(&size) {
                 return Err(-32602);
             }
-            json!({"messages":[{"role":"user","content":{"type":"text","text":format!("Topic: {topic}\nSize: {}\n\nBuild this course by calling the roadmap tools. The three rule sets below were written for a model that replies with JSON; where they say to reply with JSON, call the tool instead, and where they disagree with this paragraph, this paragraph wins. A short course: call create_roadmap once with every lesson fully written (rules A). A long course: call create_roadmap with titles and goals only (rules B), then call write_lessons one phase at a time (rules C). Set prompt to the learner's request and level to their level.\n\n--- A. Writing a whole short course ---\n{}\n\n--- B. Outlining a long course ---\n{}\n\n--- C. Writing the lessons of one phase ---\n{}",ai::size_rule(size).1,prompts::COURSE_PROMPT,prompts::OUTLINE_PROMPT,prompts::EXPAND_PROMPT)}}]})
+            let prompt = format!(
+                "Topic: {topic}\nSize: {}\n\nBuild this course by calling the roadmap tools. \
+                 For a short course, call create_roadmap once with every lesson fully written (A). \
+                 For a long course, call create_roadmap with titles and goals only (B), then call \
+                 write_lessons one phase at a time (C). Set prompt to the learner's request and level \
+                 to their level. Where the rules request JSON, pass it as tool arguments.\n\n{}\n\n\
+                 --- A. Writing a whole short course ---\n{}\n\n\
+                 --- B. Outlining a long course ---\n{}\n\n\
+                 --- C. Writing the lessons of one phase ---\n{}\n\n\
+                 --- D. Practice for each written lesson ---\n\
+                 Give each fully written lesson a practice object, inside the lesson or later with write_practice. \
+                 Its rules follow; the lesson they mention is the one you just wrote.\n{}",
+                ai::size_rule(size).1,
+                prompts::COURSE_ACCURACY,
+                prompts::COURSE_PROMPT,
+                prompts::OUTLINE_PROMPT,
+                prompts::EXPAND_PROMPT,
+                prompts::PRACTICE_PROMPT,
+            );
+            json!({"messages":[{"role":"user","content":{"type":"text","text":prompt}}]})
         }
         _ => return Err(-32601),
     })

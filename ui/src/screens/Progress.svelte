@@ -6,7 +6,7 @@
   import { nextLesson } from '../lib/progress';
   import type { Chart as ChartData, Course, Stats } from '../lib/types';
   import Icon from '../components/Icon.svelte';
-  import Chart from '../components/Chart.svelte';
+  import Viz from '../components/Viz.svelte';
   import ProgressBar from '../components/Progress.svelte';
   import Ring from '../components/Ring.svelte';
   import Select from '../components/Select.svelte';
@@ -124,7 +124,7 @@
       {/if}
     </section>
   </div>
-  <div class="progress-charts">{#if daily}<Chart chart={daily} />{/if}{#if accuracy}<Chart chart={accuracy} />{/if}</div>
+  <div class="progress-charts">{#if daily}<Viz chart={daily} />{/if}{#if accuracy}<Viz chart={accuracy} />{/if}</div>
   {/if}
 </div>
 <style>
@@ -192,7 +192,5 @@
   .tile.now { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
   /* Two charts side by side; each keeps its caption above the graph and its note below. */
   .progress-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: var(--s6); }
-  .progress-charts :global(.chart) { grid-template-columns: minmax(0, 1fr); }
-  .progress-charts :global(.chart > *) { grid-row: auto; grid-column: 1; }
   @media (max-width: 1000px) { .pg { grid-template-columns: minmax(0, 1fr); } .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .days { grid-template-columns: repeat(4, minmax(0, 1fr)); } .tn { flex-direction: column; align-items: stretch; } .tn > :global(.icon) { align-self: center; transform: rotate(90deg); } }
 </style>

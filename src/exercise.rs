@@ -611,11 +611,69 @@ impl App {
     }
 }
 
-// The program a step names, with the Windows spellings: `python` when only that exists, and `.exe` on what the compilers write.
+// The folders to look for languages in. The app keeps the PATH it started with, so on Windows a language installed
+// since is missing from it; the Path saved in the registry now (machine, then user) comes first, as in a new terminal.
 #[cfg(not(target_os = "linux"))]
-fn local_program(prog: &str) -> Option<String> {
-    let prog = if prog == "python3" && !on_path("python3") && on_path("python") { "python" } else { prog };
-    on_path(prog).then(|| prog.to_string())
+fn path_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![];
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        for (key, sub) in [(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"), (HKEY_CURRENT_USER, "Environment")] {
+            if let Some(p) = registry_path(key, sub) {
+                dirs.extend(std::env::split_paths(&p));
+            }
+        }
+    }
+    if let Some(p) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&p));
+    }
+    let mut seen = std::collections::HashSet::new();
+    dirs.retain(|d| !d.as_os_str().is_empty() && seen.insert(d.clone()));
+    dirs
+}
+// A `Path` value under `sub`, with its %VARIABLES% expanded.
+#[cfg(windows)]
+fn registry_path(key: windows_sys::Win32::System::Registry::HKEY, sub: &str) -> Option<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_SZ};
+    let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain([0]).collect::<Vec<u16>>();
+    let (sub, name) = (wide(sub), wide("Path"));
+    let mut buf = vec![0u16; 4096];
+    // Expanding can make the value longer than the size Windows first reports, so grow and ask again.
+    for _ in 0..3 {
+        let mut len = (buf.len() * 2) as u32;
+        // SAFETY: `buf` holds `len` bytes; the key and names are null-terminated wide strings that outlive the call.
+        let r = unsafe { RegGetValueW(key, sub.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+        match r {
+            0 => {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                return Some(std::ffi::OsString::from_wide(&buf[..end]));
+            }
+            234 => buf.resize(len as usize / 2 + 512, 0), // ERROR_MORE_DATA
+            _ => return None,
+        }
+    }
+    None
+}
+// Every file in `dirs` named `prog`, or (on Windows) `prog` with a PATHEXT ending such as .exe, in PATH order.
+#[cfg(any(not(target_os = "linux"), test))]
+fn candidates(prog: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let exts = if cfg!(windows) { std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into()) } else { String::new() };
+    let names = std::iter::once(prog.to_string()).chain(exts.split(';').filter(|e| !e.is_empty()).map(|e| format!("{prog}{}", e.to_lowercase()))).collect::<Vec<_>>();
+    dirs.iter().flat_map(|d| names.iter().map(move |n| d.join(n))).filter(|p| p.is_file()).collect()
+}
+// The full path of the program a step names. Windows ships Microsoft Store stubs named python3 and python that only say
+// "Python was not found", so for Python the first of python3, python and the python.org launcher `py` that really
+// answers as Python 3 is taken.
+#[cfg(any(not(target_os = "linux"), test))]
+pub(crate) fn local_program(prog: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if prog != "python3" {
+        return candidates(prog, dirs).into_iter().next();
+    }
+    ["python3", "python", "py"].iter().flat_map(|p| candidates(p, dirs)).find(|p| {
+        process(Command::new(p).arg("--version"), 10).is_ok_and(|(status, out, err, _)| status == 0 && (out + &err).trim_start().starts_with("Python 3"))
+    })
 }
 
 // Windows: a Job object holds every process of one step. It caps their memory together and how many there are, and
@@ -670,7 +728,8 @@ impl Drop for Job {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn run_code(lang: &str, code: &str, tests: Option<&str>) -> Result<Value> {
     let ([name, _, prog, main, test, run, check], secs) = language(lang)?;
-    let Some(found) = local_program(prog) else {
+    let dirs = path_dirs();
+    let Some(found) = local_program(prog, &dirs) else {
         return Ok(json!({"ok":false,"missing":lang,"output":format!("{name} is not installed on this computer yet. Install it to run this exercise.")}));
     };
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -688,13 +747,17 @@ pub(crate) fn run_code(lang: &str, code: &str, tests: Option<&str>) -> Result<Va
         let mut words = step.split_whitespace().map(|w| match w {
             "prog" => exe.to_string(),
             "./prog" => work.path().join(exe).to_string_lossy().into_owned(),
-            w if w == prog => found.clone(),
+            w if w == prog => found.to_string_lossy().into_owned(),
             w => w.to_string(),
         });
         let Some(program) = words.next() else { continue };
         let left = secs.saturating_sub(start.elapsed().as_secs()).max(1);
         let mut cmd = Command::new(program);
         cmd.args(words).current_dir(work.path());
+        // The same folders for the program, so a second tool a step starts (java after javac) is found too.
+        if let Ok(p) = std::env::join_paths(&dirs) {
+            cmd.env("PATH", p);
+        }
         #[cfg(windows)]
         let job = Job::new()?;
         #[cfg(windows)]
@@ -748,13 +811,13 @@ fn brew_name(lang: &str) -> &'static str {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn install_lang(lang: &str) -> Result<Value> {
     let ([name, _, prog, ..], _) = language(lang)?;
-    if local_program(prog).is_some() {
+    if local_program(prog, &path_dirs()).is_some() {
         return Ok(json!({"ok":true,"output":format!("{name} is already installed.")}));
     }
     if cfg!(target_os = "macos") && on_path("brew") {
         let pkg = brew_name(lang);
         let (status, out, err, timeout) = process(Command::new("brew").args(["install", pkg]), 1800)?;
-        let ok = !timeout && status == 0 && local_program(prog).is_some();
+        let ok = !timeout && status == 0 && local_program(prog, &path_dirs()).is_some();
         return Ok(json!({"ok":ok,"output":if ok {format!("{name} is installed.")} else {format!("Install failed. Try in Terminal: brew install {pkg}\n{}", tail(&(out + &err), 2000))}}));
     }
     Err(Error::bad(format!("Install {name} from its website, make sure “{prog}” is on PATH, then restart Roadmap.")))
@@ -786,4 +849,69 @@ pub(crate) fn install_tool(cmd: &str) -> Result<Value> {
     }
     let ok = on_path(cmd);
     Ok(json!({"ok":ok,"output":if ok {format!("{cmd} is installed.")} else {format!("Install failed. Try: {again}\n{}", tail(&(out + &err), 2000))}}))
+}
+// Runs Python under a line tracer in the exercise sandbox and returns each step: the line about to run, the calls on
+// the stack, the variables in the current call and how much had been printed. The steps come from running the code,
+// never from the AI. The tracer keeps its JSON under the run's 20000-character output cap.
+const TRACER: &str = r#"import sys, io, json, types
+src = open('main.py', encoding='utf-8').read()
+out, steps, size = io.StringIO(), [], 0
+result = {'truncated': False, 'error': '', 'error_line': None}
+class Stop(BaseException): pass
+SKIP = (types.ModuleType, types.FunctionType, types.BuiltinFunctionType, type)
+def show(v):
+    try: r = repr(v)
+    except Exception: r = '?'
+    return r if len(r) <= 60 else r[:57] + '...'
+def names(f):
+    s = []
+    while f is not None:
+        if f.f_code.co_filename == '<main>': s.append('main' if f.f_code.co_name == '<module>' else f.f_code.co_name)
+        f = f.f_back
+    return s[::-1]
+def trace(f, event, arg):
+    global size
+    if f.f_code.co_filename != '<main>': return None
+    if event in ('line', 'return'):
+        v = [[k, show(x)] for k, x in f.f_locals.items() if not k.startswith('__') and not isinstance(x, SKIP)][:15]
+        s = {'line': f.f_lineno, 'stack': names(f), 'vars': v, 'out': len(out.getvalue())}
+        if event == 'return': s['ret'] = show(arg)
+        size += len(json.dumps(s))
+        if size > 15000 or len(steps) >= 400:
+            result['truncated'] = True
+            raise Stop
+        steps.append(s)
+    return trace
+real = sys.stdout
+sys.stdout = out
+try:
+    code = compile(src, '<main>', 'exec')
+    sys.settrace(trace)
+    exec(code, {'__name__': '__main__'})
+except Stop:
+    pass
+except SyntaxError as e:
+    result['error'], result['error_line'] = 'SyntaxError: ' + str(e.msg), e.lineno
+except BaseException as e:
+    tb, line = e.__traceback__, None
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == '<main>': line = tb.tb_lineno
+        tb = tb.tb_next
+    result['error'], result['error_line'] = (type(e).__name__ + ': ' + str(e))[:300], line
+finally:
+    sys.settrace(None)
+    sys.stdout = real
+result['steps'], result['output'] = steps, out.getvalue()[:3000]
+print('@@TRACE@@' + json.dumps(result))
+"#;
+pub(crate) fn trace_python(code: &str) -> Result<Value> {
+    let out = run_code("python", code, Some(TRACER))?;
+    if truth(&out["missing"]) {
+        return Err(Error::bad(text(&out["output"])));
+    }
+    let o = text(&out["output"]);
+    o.rfind("@@TRACE@@")
+        .and_then(|i| serde_json::from_str::<Value>(o[i + 9..].lines().next().unwrap_or("")).ok())
+        .and_then(|r| crate::clean_run(&r))
+        .ok_or_else(|| Error::bad(format!("The code could not be traced.\n{}", tail(&o, 600))))
 }

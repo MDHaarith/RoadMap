@@ -238,7 +238,7 @@ impl App {
             ("GET", "api/settings") => {
                 let c = self.config();
                 let mut out = json!({"base":c.get("base").unwrap_or(&json!("")),"model":c.get("model").unwrap_or(&json!("")),"small":string(&c["small"]),"usage":self.usage(),"prices":c["prices"].as_object().cloned().unwrap_or_default(),"key_set":truth(&c["key"]),"theme":self.theme(),"videos":clean_prefs(&c["videos"]),
-                    "effort":self.default_effort(),"damaged":self.damaged()?,"goal":self.goal(),"os":std::env::consts::OS,"unsandboxed":truth(&c["unsandboxed"])});
+                    "effort":self.default_effort(),"damaged":self.damaged()?,"goal":self.goal(),"os":std::env::consts::OS,"unsandboxed":truth(&c["unsandboxed"]),"telemetry":c["telemetry"] != false});
                 // Settings shows which AI programs this computer has.
                 out["opencode"] = json!(crate::harness::find_opencode().is_some());
                 out["claude"] = json!(crate::harness::find_claude().is_some());
@@ -344,6 +344,16 @@ impl App {
                 return Ok(json!({}));
             }
             ("GET", "api/stamp") => return Ok(self.library_stamp()),
+            ("PUT", "api/telemetry") => {
+                let _guard = self.guard();
+                self.write_config(&merge(self.config(), json!({"telemetry":truth(&b["on"])})))?;
+                return Ok(json!({}));
+            }
+            // An error the page could not handle; kept in crash.log and reported like a crash.
+            ("POST", "api/crash") => {
+                self.crash("ui", &string(&b["message"]), &string(&b["stack"]), false);
+                return Ok(json!({}));
+            }
             ("PUT", "api/unsandboxed") => {
                 let _guard = self.guard();
                 self.write_config(&merge(self.config(), json!({"unsandboxed":truth(&b["on"])})))?;
@@ -397,6 +407,7 @@ impl App {
                     }
                 }
                 self.save(&c)?;
+                self.track("roadmap_created", json!({"source":"app","category":c["category"],"size":b["size"],"project":!string(&c["folder"]).is_empty(),"lessons":lessons(&c).count()}));
                 let cid = string(&c["id"]);
                 // Writing the first phase, videos and the walkthrough below still count as creating it.
                 self.claim_usage(&crate::ai::meter().0, &cid);
@@ -415,6 +426,11 @@ impl App {
                     Err(e) => eprintln!("learner walkthrough failed: {e}"),
                 }
                 return Ok(c);
+            }
+            // Steps through a lesson's Python visual: the app runs the code itself, in the exercise sandbox.
+            ("POST", "api/trace") => {
+                self.may_run()?;
+                return crate::exercise::trace_python(&cap(&text(&b["code"]), 4000));
             }
             ("POST", "api/run") => {
                 self.may_run()?;
@@ -472,9 +488,10 @@ impl App {
             ("POST", "api/install") => return install_lang(&string(&b["lang"])),
             ("POST", "api/chat") => {
                 let (c, l, ms) = self.chat_args(b)?;
-                let answer = self.tutor(&c, &merge(l.clone(), json!({"watching":b["video"]})), ms.clone(), &mut None, &mut |_, _| {})?;
-                self.save_chat(&string(&c["id"]), &string(&l["id"]), &ms, &answer, &[]);
-                return Ok(json!({"text":answer}));
+                let mut charts = vec![];
+                let answer = self.tutor(&c, &merge(l.clone(), json!({"watching":b["video"]})), ms.clone(), &mut None, &mut charts, &mut |_, _| {})?;
+                self.save_chat(&string(&c["id"]), &string(&l["id"]), &ms, &answer, &[], &charts);
+                return Ok(json!({"text":answer,"charts":charts}));
             }
             ("POST", "api/opencode/install") => {
                 crate::harness::install_opencode().map_err(Error::bad)?;
@@ -487,7 +504,7 @@ impl App {
             _ => {}
         }
         let re = regex(
-            r"^api/courses/([0-9a-f]{12})(/walkthrough|/blueprint|/milestone|/notes|/state|/videos|/video-names|/practice|/paused|/adapt|/revise|/expand|/export|/summary|/setup|/work|/edit|/apply|/prefs|/chat|/exam|/cards|/check|/offline)?$",
+            r"^api/courses/([0-9a-f]{12})(/walkthrough|/blueprint|/milestone|/notes|/state|/videos|/video-names|/practice|/paused|/adapt|/revise|/expand|/export|/summary|/setup|/work|/edit|/apply|/prefs|/chat|/exam|/cards|/check|/design|/offline)?$",
         );
         let m = re.captures(path).ok_or_else(Error::missing)?;
         let cid = &m[1];
@@ -512,6 +529,7 @@ impl App {
             }
             ("POST", "/cards") => self.make_cards(cid, b),
             ("POST", "/check") => self.check_work(cid, b),
+            ("POST", "/design") => self.check_design(cid, b),
             ("GET", "/offline") => self.offline_status(cid),
             ("POST", "/offline") => self.set_offline(cid, b),
             ("DELETE", "") => {
@@ -587,6 +605,14 @@ impl App {
                 }
                 // Newly finished lessons and quizzes count toward the daily goal.
                 let done = b["done"].as_object().into_iter().flatten().filter(|(k, v)| truth(v) && !truth(&old["done"][k.as_str()])).map(|(k, _)| format!("{cid}/{k}")).collect::<Vec<_>>();
+                if !done.is_empty() {
+                    self.track("lessons_completed", json!({"category":crate::telemetry::category(&c["category"]),"count":done.len()}));
+                    if lessons(&c).all(|l| truth(&b["done"][string(&l["id"])])) {
+                        let mut now = c.clone();
+                        now["state"]["done"] = b["done"].clone();
+                        self.track("roadmap_completed", self.progress(&now));
+                    }
+                }
                 let mut steps = 0;
                 let (mut right, mut asked) = (0, 0);
                 for (lid, q) in b["quiz"].as_object().into_iter().flatten() {
@@ -855,7 +881,7 @@ impl App {
         }
     }
     pub fn chat_stream(&self, body: &Value, on_piece: &mut dyn FnMut(&str) -> Result<()>) -> Result<String> {
-        self.chat_stream_with(body, on_piece, &mut |_, _| {})
+        self.chat_stream_with(body, on_piece, &mut |_, _| {}, &mut |_| {})
     }
     // on_status hears what the tutor is doing between pieces; with `true` it is a finished step, kept with the reply.
     // "api/chat/stop" ends the reply early.
@@ -864,8 +890,11 @@ impl App {
         body: &Value,
         on_piece: &mut dyn FnMut(&str) -> Result<()>,
         on_status: &mut dyn FnMut(&str, bool),
+        // Each chart the tutor drew, cleaned, once its answer is done.
+        on_chart: &mut dyn FnMut(&Value),
     ) -> Result<String> {
         let (c, l, msgs) = self.chat_args(body)?;
+        let mut charts = vec![];
         self.stop_chat.store(false, Ordering::Relaxed);
         let mut pieces = String::new();
         let mut started = false;
@@ -887,19 +916,20 @@ impl App {
                 Ok(())
             };
             crate::ai::metering((string(&c["id"]), "tutor"), || self.with_effort(&body["effort"], || self.thinking(&cap(&string(&body["thinking"]), 64), || {
-                self.tutor(&c, &merge(l.clone(), json!({"watching":body["video"]})), msgs.clone(), &mut Some(&mut out), on_status)
+                self.tutor(&c, &merge(l.clone(), json!({"watching":body["video"]})), msgs.clone(), &mut Some(&mut out), &mut charts, on_status)
             })))
         };
         match result {
             // A stopped reply keeps what had arrived and adds no note; the page already knows.
             Err(e) if e.status == 499 => {
                 if started {
-                    self.save_chat(&string(&c["id"]), &string(&l["id"]), &msgs, &pieces, &steps);
+                    self.save_chat(&string(&c["id"]), &string(&l["id"]), &msgs, &pieces, &steps, &charts);
                 }
                 Err(e)
             }
             Ok(text) => {
-                self.save_chat(&string(&c["id"]), &string(&l["id"]), &msgs, &text, &steps);
+                charts.iter().for_each(&mut *on_chart);
+                self.save_chat(&string(&c["id"]), &string(&l["id"]), &msgs, &text, &steps, &charts);
                 let text = if text.is_empty() { "(No answer.)".into() } else { text };
                 if !started { on_piece(&text)?; }
                 Ok(text)

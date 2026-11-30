@@ -1,6 +1,6 @@
 [package]
 name = "roadmap-app"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 default-run = "roadmap-app"
 rust-version = "1.92"
@@ -38,7 +38,7 @@ libc = "0.2"
 
 # Job objects that cap an exercise's memory and processes; already in the build through other crates.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }
 
 [profile.release]
 strip = true

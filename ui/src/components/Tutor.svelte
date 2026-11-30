@@ -4,6 +4,9 @@
   import ModelPicker from './ModelPicker.svelte';
   import EffortPicker from './EffortPicker.svelte';
   import StreamText from './StreamText.svelte';
+  import Viz from './Viz.svelte';
+  import Visual from './Visual.svelte';
+  import { isVisual } from '../lib/types';
   import { tick, untrack } from 'svelte';
   import { appState, ask, retryAsk, save, keyFor, stopAsk, clearChat, defaultEffort, flushSave, message } from '../lib/state.svelte';
   import { CHIPS } from '../lib/format';
@@ -76,7 +79,7 @@
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions — Delegates clicks from the formatter’s keyboard-accessible seek buttons. -->
   <div class="chat-log">
   <div id="log" class="log" role="log" bind:this={log} aria-live="polite" aria-relevant="additions text" onscroll={scrolled} ontogglecapture={() => { if (atBottom) void tick().then(newest); }} onclick={e => { const target = (e.target as Element).closest<HTMLElement>('[data-seek]'); if (target) seek(Number(target.dataset.seek), Number(target.dataset.at)); }}>
-    {#each msgs as m, i}{#if m.content}<div class={`msg message-enter ${m.role === 'user' ? 'u' : 'a'}`}>{#if m.role === 'user'}{m.content}{:else}{#if m.steps?.length === 1}<p class="tutor-steps">{m.steps[0]}</p>{:else if m.steps?.length}<details class="tutor-steps"><summary>Checked {m.steps.length} things</summary><ul>{#each m.steps as step}<li>{step}</li>{/each}</ul></details>{/if}<StreamText text={m.content} live={busy && i === msgs.length - 1} />{/if}</div>
+    {#each msgs as m, i}{#if m.content}<div class={`msg message-enter ${m.role === 'user' ? 'u' : 'a'}`}>{#if m.role === 'user'}{m.content}{:else}{#if m.steps?.length === 1}<p class="tutor-steps">{m.steps[0]}</p>{:else if m.steps?.length}<details class="tutor-steps"><summary>Checked {m.steps.length} things</summary><ul>{#each m.steps as step}<li>{step}</li>{/each}</ul></details>{/if}<StreamText text={m.content} live={busy && i === msgs.length - 1} />{#each m.charts || [] as chart}{#if isVisual(chart)}<Visual visual={chart} />{:else}<Viz {chart} />{/if}{/each}{/if}</div>
       {#if i === msgs.length - 1 && m.role === 'assistant' && !busy && !/\(The answer was cut off\.\)$/.test(m.content) && m.content !== '(No answer.)'}<div class="tutor-followups" role="group" aria-label="Follow up on this reply">{#each FOLLOWUPS as [name, ask]}<button type="button" disabled={!!appState.busyKey || clearing} onclick={() => send(ask)}>{name}</button>{/each}</div>{/if}{/if}{/each}
     {#if !msgs.length}<div class="tutor-empty"><p class="muted">Ask a question or share what you have tried. The tutor can help you find your next step.</p><div class="ruled tutor-starters">{#each CHIPS as chip}<button type="button" disabled={!!appState.busyKey || clearing} aria-label={chip} onclick={() => send(chip)}><strong>{names[chip]}</strong><span>{descriptions[chip]}</span></button>{/each}</div></div>{/if}
     {#if failed && !busy}<div class="err tutor-error message-enter" role="alert"><p><strong>The tutor could not answer.</strong> {failed.error}</p><button type="button" class="btn secondary sm" disabled={!!appState.busyKey || clearing} onclick={() => void retryAsk()}>Try again</button></div>{/if}

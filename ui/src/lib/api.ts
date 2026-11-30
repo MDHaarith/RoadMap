@@ -1,4 +1,5 @@
 import { invoke, Channel } from '@tauri-apps/api/core';
+import type { Chart, Visual } from './types';
 
 export function apiError(error: unknown): Error & { status?: number } {
   if (error instanceof Error) return error;
@@ -17,7 +18,7 @@ export async function api<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: st
 }
 
 /** A status with `done` is a finished step to keep with the reply; without it, it is what the tutor is doing now. */
-export interface TutorStatus { text: string; done: boolean }
+export interface TutorStatus { text: string; done: boolean; chart?: Chart | Visual }
 export async function chatStream(body: object, onPiece: (piece: string) => void, onStatus: (status: TutorStatus) => void = () => {}): Promise<string> {
   const ch = new Channel<string>(), status = new Channel<TutorStatus>();
   ch.onmessage = onPiece; status.onmessage = onStatus;

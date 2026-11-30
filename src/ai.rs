@@ -126,8 +126,42 @@ fn obj(p: Value) -> Value {
 }
 fn lesson_schema() -> Value {
     json!({"title":s(),"goal":s(),"concepts":arr(s()),"tasks":arr(s()),"done":arr(s()),"query":s(),"lookups":arr(s()),"warn":s(),
-        "charts":arr(obj(json!({"title":s(),"kind":{"type":"string","enum":["line","bar"]},"x":s(),"y":s(),"labels":arr(s()),
-            "series":arr(obj(json!({"name":s(),"values":arr(json!({"type":"number"}))}))),"note":s()})))})
+        "charts":arr(chart_schema()),"visuals":arr(visual_schema())})
+}
+// Diagrams, data-structure players and Python traces: data only, drawn by Visual.svelte (see the visuals rule in the prompts).
+pub(crate) fn visual_schema() -> Value {
+    let edge = || obj(json!({"from":s(),"to":s(),"label":s()}));
+    obj(json!({"title":s(),"kind":pick(&crate::VISUAL_KINDS),
+        "nodes":arr(obj(json!({"id":s(),"label":s(),"group":s(),"shape":pick(&crate::SHAPES),"fields":arr(s())}))),"edges":arr(edge()),
+        "frames":arr(obj(json!({"note":s(),"nodes":arr(obj(json!({"id":s(),"label":s()}))),"edges":arr(edge()),
+            "marks":arr(obj(json!({"id":s(),"color":pick(&crate::CHART_COLORS)}))),"pointers":arr(obj(json!({"name":s(),"at":s()})))}))),
+        "code":s(),"notes":arr(obj(json!({"line":n(),"note":s()}))),"note":s()}))
+}
+fn n() -> Value {
+    json!({"type":"number"})
+}
+fn pick(v: &[&str]) -> Value {
+    json!({"type":"string","enum":v})
+}
+// The AI sends only data and named colours; the app draws every kind (see Viz.svelte and the charts rule in the prompts).
+pub(crate) fn chart_schema() -> Value {
+    let maybe = || json!({"type":["number","null"]});
+    let point = ["x", "y", "size", "value", "target", "low", "high", "open", "close", "start", "end"].iter().fold(json!({"label":s(),"group":s()}), |mut o, k| { o[*k] = maybe(); o });
+    obj(json!({"title":s(),"kind":pick(&crate::CHART_KINDS),"x":s(),"y":s(),"unit":s(),"labels":arr(s()),
+        "series":arr(obj(json!({"name":s(),"role":pick(&crate::CHART_ROLES),"as":pick(&["bar","line","area"]),"color":pick(&crate::CHART_COLORS),"values":arr(n())}))),
+        "points":arr(obj(point)),"links":arr(obj(json!({"from":s(),"to":s(),"value":n()}))),
+        "highlight":arr(obj(json!({"series":n(),"index":n(),"color":pick(&crate::CHART_COLORS)}))),
+        "compare":pick(&["","plan","previous","forecast"]),"note":s(),"model":model_schema()}))
+}
+// The live, slider-driven version of a chart; see the model rule in the course prompts.
+fn model_schema() -> Value {
+    let named = |v: Value| obj(json!({"name":s(),"value":v}));
+    let predict = obj(json!({"question":s(),"set":arr(named(n())),"outcome":s(),"label":s(),"expect":{"type":"string","enum":["up","down","same"]},"working":s()}));
+    json!({"anyOf":[{"type":"null"},obj(json!({"inputs":arr(obj(json!({"name":s(),"label":s(),"min":n(),"max":n(),"step":n(),"value":n()}))),
+        "x":s(),"from":n(),"to":n(),"lines":arr(obj(json!({"name":s(),"formula":s()}))),"mark":s(),"at":s(),"gap":s(),"predict":{"anyOf":[{"type":"null"},predict]}}))]})
+}
+fn category_schema() -> Value {
+    json!({"type":"string","enum":crate::telemetry::CATEGORIES})
 }
 fn course_schema(project: bool) -> Value {
     let mut l = lesson_schema();
@@ -135,7 +169,7 @@ fn course_schema(project: bool) -> Value {
         l["files"] = arr(s());
     }
     obj(
-        json!({"title":s(),"summary":s(),"needs":needs_schema(false),"phases":arr(obj(json!({"title":s(),"blurb":s(),"lessons":arr(obj(l))})))}),
+        json!({"title":s(),"summary":s(),"category":category_schema(),"needs":needs_schema(false),"phases":arr(obj(json!({"title":s(),"blurb":s(),"lessons":arr(obj(l))})))}),
     )
 }
 // Whether a size is planned as an outline first, and the size line the designer is given.
@@ -239,6 +273,9 @@ fn messages(system: &str, user: String) -> Vec<Value> {
         json!({"role":"system","content":system}),
         json!({"role":"user","content":user}),
     ]
+}
+fn course_messages(system: &str, user: String) -> Vec<Value> {
+    messages(&format!("{system}\n\n{COURSE_ACCURACY}"), user)
 }
 impl App {
     /// Models of one provider: ChatGPT lists the ones this sign-in may use, any other service is asked for `/models`.
@@ -419,6 +456,33 @@ impl App {
         Ok(json!({"verdict":if ["done","partly","not_yet"].iter().any(|v| d["verdict"]==*v) {d["verdict"].clone()} else {json!("partly")},
             "summary":cap(&string(&d["summary"]),600),"next":cap(&string(&d["next"]),300),
             "items":list(&d["items"]).iter().take(15).map(|i| json!({"task":cap(&string(&i["task"]),300),"met":i["met"]==true,"note":cap(&string(&i["note"]),500)})).collect::<Vec<_>>()}))
+    }
+    /// Reads an uploaded design file (KiCad, STL, FreeCAD, Gerber, drill, DXF) with the app's own parsers, then has the AI
+    /// review only the facts read from it against the lesson. The file itself is never sent to the AI service.
+    pub(crate) fn check_design(&self, cid: &str, b: &Value) -> Result<Value> {
+        use base64::Engine;
+        let c = self.load(cid)?;
+        let l = lesson(&c, &b["lesson"])?;
+        let name = cap(&string(&b["name"]), 200);
+        let data = base64::engine::general_purpose::STANDARD.decode(string(&b["data"]).as_bytes()).map_err(|_| Error::bad("The file could not be read."))?;
+        let d = crate::cad::read_design(&name, &data)?;
+        let facts = list(&d["facts"]).iter().map(|f| format!("- {}: {}", text(&f["label"]), text(&f["value"]))).collect::<Vec<_>>().join("\n");
+        let problems = strs(&d["problems"], 30).iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n");
+        let user = format!(
+            "Lesson: {}\nGoal: {}\nTasks:\n{}\nDone when:\n{}\n\nFile: {name} ({})\nWhat the app read from it:\n{facts}\n\nProblems the app found for certain:\n{}",
+            text(&l["title"]), text(&l["goal"]),
+            list(&l["tasks"]).iter().map(|t| format!("- {}", text(t))).collect::<Vec<_>>().join("\n"),
+            list(&l["done"]).iter().map(|t| format!("- {}", text(t))).collect::<Vec<_>>().join("\n"),
+            text(&d["format"]), if problems.is_empty() { "(none)".into() } else { problems },
+        );
+        const VERDICTS: [&str; 3] = ["ready", "fix_first", "rework"];
+        let r = parse(&self.llm(messages(DESIGN_PROMPT, user), "design",
+            obj(json!({"verdict":pick(&VERDICTS),"summary":s(),"issues":arr(obj(json!({"severity":pick(&["must","should","tip"]),"where":s(),"problem":s(),"fix":s()}))),"good":arr(s())})))?, "a design review")?;
+        Ok(json!({"name":name,"format":d["format"],"facts":d["facts"],"problems":d["problems"],
+            "verdict":r["verdict"].as_str().filter(|v| VERDICTS.contains(v)).unwrap_or("fix_first"),
+            "summary":cap(&string(&r["summary"]),600),"good":strs(&r["good"],6).iter().map(|g| cap(g,300)).collect::<Vec<_>>(),
+            "issues":list(&r["issues"]).iter().take(15).map(|i| json!({"severity":i["severity"].as_str().filter(|v| ["must","should","tip"].contains(v)).unwrap_or("should"),
+                "where":cap(&string(&i["where"]),120),"problem":cap(&string(&i["problem"]),500),"fix":cap(&string(&i["fix"]),600)})).collect::<Vec<_>>()}))
     }
     pub(crate) fn fetch_transcripts(self: &Arc<Self>, videos: Vec<Value>) {
         let ids = self.queue_transcripts(videos);
@@ -735,10 +799,10 @@ impl App {
         self.drafts.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
         DRAFTING.with(|d| d.set(true));
         let answer = self.llm(
-                messages(system, rows.join("\n")),
+                course_messages(system, rows.join("\n")),
                 "course",
                 if outline {
-                    obj(json!({"title":s(),"summary":s(),"needs":needs_schema(true),"stages":arr(obj(json!({"title":s(),"blurb":s(),"phases":arr(obj(json!({"title":s(),"blurb":s(),"lessons":arr(brief())})))})))}))
+                    obj(json!({"title":s(),"summary":s(),"category":category_schema(),"needs":needs_schema(true),"stages":arr(obj(json!({"title":s(),"blurb":s(),"phases":arr(obj(json!({"title":s(),"blurb":s(),"lessons":arr(brief())})))})))}))
                 } else {
                     course_schema(!folder.is_empty())
                 },
@@ -785,7 +849,7 @@ impl App {
                 "The AI returned a course with no lessons. Try again, or use a stronger model.",
             ));
         }
-        let mut c = json!({"id":random_hex(6)?,"prompt":prompt,"level":level,"folder":root,"title":cap(&if truth(&d["title"]){text(&d["title"])}else{prompt.into()},200),"summary":cap(&string(&d["summary"]),600),"phases":phases,"state":{"checks":{},"done":{},"notes":{},"last":"1.1"}});
+        let mut c = json!({"id":random_hex(6)?,"created":self.today(),"prompt":prompt,"level":level,"folder":root,"title":cap(&if truth(&d["title"]){text(&d["title"])}else{prompt.into()},200),"summary":cap(&string(&d["summary"]),600),"phases":phases,"state":{"checks":{},"done":{},"notes":{},"last":"1.1"}});
         if outline {
             c["stages"] = json!(clean_stages(&d["stages"]));
         }
@@ -793,6 +857,8 @@ impl App {
         if !needs.is_empty() {
             c["needs"] = json!(needs);
         }
+        // The topic group for anonymous statistics; see telemetry.rs.
+        c["category"] = json!(crate::telemetry::category(&d["category"]));
         Ok(c)
     }
     // Writes the lessons of the phase holding `lid` that are still only a title and a goal.
@@ -835,7 +901,7 @@ impl App {
         rows.extend(self.learned(cid, 60)?);
         let d = parse(
             &self.llm(
-                messages(EXPAND_PROMPT, rows.join("\n")),
+                course_messages(EXPAND_PROMPT, rows.join("\n")),
                 "lessons",
                 obj(json!({"lessons":arr(obj(lesson_schema()))})),
             )?,
@@ -1778,6 +1844,9 @@ impl App {
             out.push(tool("read_project_file","Read one text file from the learner's project, as it is on disk now. Call it when the lesson's files, already given to you, are not enough to answer. Dependency folders, hidden files and secrets cannot be read.",json!({"path":{"type":"string","description":"Path relative to the project folder, for example src/app.py"}})));
             out.push(tool("get_project_changes","Show what the learner changed in their project since their last Git commit: the list of changed files and the diff. Call it when they ask for a review of their work, or say something stopped working. Takes no arguments.",json!({})));
         }
+        // The tutor sends chart data only; the app checks it with clean_chart and draws it under the reply.
+        out.push(tool("show_chart","Draw a chart under your reply. Call it when a picture of numbers explains better than words: a trend, a comparison, a breakdown, a flow, a plan against actuals. Give only the data and named colours, by the same rules as the lesson charts: the app draws, styles and animates it. At most 3 charts a reply; then say in words what the chart shows.",chart_schema()["properties"].clone()));
+        out.push(tool("show_visual","Draw a diagram, an algorithm player or a Python trace under your reply, by the same rules as the lesson visuals: give only the data; the app lays out, draws and animates it. Use a diagram (flowchart, sequence, class, er, state, architecture) for how parts connect or the order things happen; a player (array, list, tree, graph, stack, queue, hashmap) for how a data structure changes step by step; trace to run a short Python snippet so the learner can step through it line by line and watch the variables. The app runs a trace itself and tells you what it printed. Counts toward the 3 charts a reply.",visual_schema()["properties"].clone()));
         if truth(&l["videos"]) {
             out.push(tool("read_video_transcript","Read what is said in one of this lesson's videos, with the time of each part. Call it before you say anything about what a video covers, explains or leaves out, and to find the moment a topic is covered.",json!({"video":{"type":"integer","description":"The video's number in the lesson's video list, starting at 1"},"from_minute":{"type":"integer","description":"Where to start reading, in minutes from the start of the video. Use 0 for the beginning."}})));
         }
@@ -1830,6 +1899,8 @@ impl App {
         l: &Value,
         msgs: Vec<Value>,
         on_text: &mut Sink<'_>,
+        // Charts the tutor drew with show_chart, already cleaned, in order.
+        charts: &mut Vec<Value>,
         // Told in plain words what the tutor is doing, so a long wait is not a blank one.
         // `true` marks a finished step, which the chat keeps under the reply.
         on_status: &mut dyn FnMut(&str, bool),
@@ -1865,15 +1936,41 @@ impl App {
                     "list_project_files" => ("Looking through your project", "Listed your project files".into()),
                     "read_project_file" => ("Reading a file of your project", format!("Read {}", arg("path"))),
                     "get_project_changes" => ("Checking what you changed", "Checked your changes since the last commit".into()),
+                    "show_chart" => ("Drawing a chart", format!("Drew a chart: {}", arg("title"))),
+                    "show_visual" => ("Drawing a visual", format!("Drew {}", arg("title"))),
                     "read_video_transcript" => ("Reading the video transcript", format!("Read the transcript of video {} from minute {}", a.as_ref().and_then(|a| a["video"].as_u64()).unwrap_or(1).max(1), a.as_ref().and_then(|a| a["from_minute"].as_i64()).unwrap_or(0).max(0))),
                     _ => ("Thinking", String::new()),
                 };
                 on_status(doing, false);
-                let out = a.and_then(|a| self.tool_result(c, l, &string(&f["name"]), &a).ok());
+                let out = if f["name"] == "show_chart" {
+                    a.as_ref().and_then(crate::clean_chart).filter(|_| charts.len() < 3).map(|chart| {
+                        charts.push(chart);
+                        "The chart is shown to the learner under your reply.".to_string()
+                    })
+                } else if f["name"] == "show_visual" {
+                    a.as_ref().and_then(crate::clean_visual).filter(|_| charts.len() < 3).map(|mut v| {
+                        let mut said = "It is shown to the learner under your reply.".to_string();
+                        if v["kind"] == "trace" {
+                            // The real run, so the tutor explains what the code did, not what it guessed.
+                            match self.may_run().and_then(|_| crate::exercise::trace_python(&string(&v["code"]))) {
+                                Ok(r) => {
+                                    said = format!("The learner can step through it. It printed:\n{}\n{}", if truth(&r["output"]) { text(&r["output"]) } else { "(nothing)".into() },
+                                        if truth(&r["error"]) { format!("It stopped with {} on line {}.", text(&r["error"]), r["error_line"]) } else { String::new() });
+                                    v["run"] = r;
+                                }
+                                Err(e) => said = format!("It is shown, but was not run: {}", e.message),
+                            }
+                        }
+                        charts.push(v);
+                        said
+                    })
+                } else {
+                    a.and_then(|a| self.tool_result(c, l, &string(&f["name"]), &a).ok())
+                };
                 if out.is_some() {
                     on_status(&did, true);
                 }
-                let out = out.unwrap_or_else(|| "That tool or argument does not exist.".into());
+                let out = out.unwrap_or_else(|| if f["name"] == "show_chart" || f["name"] == "show_visual" { "Nothing was drawn: its data broke the rules for its kind, or 3 charts were already drawn." } else { "That tool or argument does not exist." }.into());
                 all.push(json!({"role":"tool","tool_call_id":k["id"],"content":cap(&out,12000)}));
             }
             if on_text.is_some() && self.stop_chat.load(Ordering::Relaxed) {
@@ -1899,6 +1996,11 @@ impl App {
                 let steps = strs(&m["steps"], 8).iter().map(|s| cap(s, 120)).collect::<Vec<_>>();
                 if m["role"] == "assistant" && !steps.is_empty() {
                     out["steps"] = json!(steps);
+                }
+                // Charts come back from the page with the history, so they are cleaned again before they are saved.
+                let charts = crate::clean_charts(&m["charts"]);
+                if m["role"] == "assistant" && !charts.is_empty() {
+                    out["charts"] = json!(charts);
                 }
                 Ok(out)
             })
@@ -1999,7 +2101,7 @@ impl App {
         let c = self.load(cid)?;
         let rows = self.plan_rows(cid, &c, "")?;
         let shape = json!({"note":s(),"drop":arr(s()),"add":arr(obj(json!({"after":s(),"lesson":obj(lesson_schema())})))});
-        let d = parse(&self.llm(messages(ADAPT_PROMPT, rows.join("\n")), "changes", obj(shape))?, "a plan")?;
+        let d = parse(&self.llm(course_messages(ADAPT_PROMPT, rows.join("\n")), "changes", obj(shape))?, "a plan")?;
         let mut proposal = d;
         proposal["label"] = json!("Suggested adjustment");
         previews(&c, vec![proposal])
@@ -2011,7 +2113,7 @@ impl App {
         let plan = json!({"label":s(),"note":s(),"drop":arr(s()),"add":arr(obj(json!({"after":s(),"lesson":obj(lesson_schema())}))),
             "phases":arr(obj(json!({"after":s(),"title":s(),"blurb":s(),"lessons":arr(obj(json!({"title":s(),"goal":s()})))})))});
         let d = parse(
-            &self.llm(messages(REVISE_PROMPT, rows.join("\n")), "changes", obj(json!({"options":arr(obj(plan))})))?,
+            &self.llm(course_messages(REVISE_PROMPT, rows.join("\n")), "changes", obj(json!({"options":arr(obj(plan))})))?,
             "a plan",
         )?;
         previews(&c, list(&d["options"]).iter().take(3).cloned().collect())
@@ -2037,7 +2139,7 @@ impl App {
         rows.push(format!("What the learner wants: {how}"));
         let d = parse(
             &self.llm(
-                messages(LESSON_PROMPT, rows.join("\n")),
+                course_messages(LESSON_PROMPT, rows.join("\n")),
                 "lesson",
                 obj(json!({"options":arr(obj(json!({"label":s(),"lesson":obj(lesson_schema())})))})),
             )?,
@@ -2375,12 +2477,25 @@ pub(crate) fn transcript_lines(j: &Value) -> Vec<(i64, String)> {
     }
     lines
 }
-// One line per lesson with what the learner did in it, for the prompts that change a course.
+// Match the overview: an unnumbered phase continues the preceding stage, and equipment uses 1-based stages.
+fn phases_with_stage(c: &Value) -> impl Iterator<Item = (&Value, u64)> {
+    let mut stage = 1;
+    list(&c["phases"]).iter().map(move |phase| {
+        if let Some(index) = phase["stage"].as_u64() {
+            stage = index.saturating_add(1);
+        }
+        (phase, stage)
+    })
+}
+
 fn progress(c: &Value) -> Vec<String> {
     let st = &c["state"];
     let mut rows = vec![];
-    for (n, p) in list(&c["phases"]).iter().enumerate() {
-        rows.push(format!("Phase {}: {}", n + 1, text(&p["title"])));
+    if !list(&c["needs"]).is_empty() {
+        rows.push(format!("Equipment requirements (an omitted stage means stage 1): {}", c["needs"]));
+    }
+    for (n, (p, stage)) in phases_with_stage(c).enumerate() {
+        rows.push(format!("Stage {stage}, phase {}: {}", n + 1, text(&p["title"])));
         for l in list(&p["lessons"]) {
             let lid = string(&l["id"]);
             let done = truth(&st["done"][&lid]);
@@ -2427,11 +2542,13 @@ fn progress(c: &Value) -> Vec<String> {
                 )
             } else {
                 format!(
-                    "- {lid} {} [{}]. Concepts: {}. Tasks: {}",
+                    "- {lid} {} [{}]. Goal: {}. Concepts: {}. Tasks: {}. Checks: {}",
                     text(&l["title"]),
                     facts.join(", "),
+                    string(&l["goal"]),
                     joined(&l["concepts"]),
-                    joined(&l["tasks"])
+                    joined(&l["tasks"]),
+                    joined(&l["done"])
                 )
             });
         }

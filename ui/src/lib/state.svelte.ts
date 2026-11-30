@@ -137,17 +137,25 @@ export async function loadLibrary() {
   // ChatGPT model names come from the server, so load them early: the tutor then shows "GPT-5.6 Terra", not the raw id.
   if (cfg.base === 'codex') void loadModels();
 }
-// Each history entry made in the app carries its depth, so Back knows whether there is an earlier app screen to return to.
+// Each history entry made in the app carries its depth and the screen it was opened from.
+// Back goes up to its parent screen: through history when that is the entry behind, else in place of this entry,
+// so Back never returns to the screen just left.
+const norm = (h: string) => (h === '' || h === '#' ? '#/' : h);
 let depth = typeof history.state?.depth === 'number' ? history.state.depth : 0;
-history.replaceState({ depth }, '');
+let here = norm(location.hash);
+history.replaceState({ ...history.state, depth }, '');
 export function hashChanged() {
   if (typeof history.state?.depth === 'number') depth = history.state.depth;
-  else history.replaceState({ depth: ++depth }, '');
+  else history.replaceState({ depth: ++depth, prev: here }, '');
+  here = norm(location.hash);
   void route();
 }
-export function goBack(fallback: string) { if (depth > 0) history.back(); else location.hash = fallback; }
+export function goBack(parent: string) {
+  if (depth > 0 && history.state?.prev === norm(parent)) history.back();
+  else redirect(norm(parent));
+}
 // Swap the current entry instead of adding one, so Back never lands on a page that sends you forward again.
-export function redirect(hash: string) { history.replaceState(history.state, '', hash); void route(); }
+export function redirect(hash: string) { history.replaceState(history.state, '', hash); here = norm(location.hash); void route(); }
 export async function route() {
   const version = ++appState.routeVersion;
   appState.screen = 'loading';
@@ -245,7 +253,7 @@ export async function ask(text: string) {
   msgs.push({ role: 'assistant', content: '' });
   const m = msgs[msgs.length - 1];
   try {
-    const full = await chatStream(body, piece => { m.content += piece; }, status => { if (status.done) { m.steps ||= []; m.steps.push(status.text); } else appState.tutorStatus = status.text; });
+    const full = await chatStream(body, piece => { m.content += piece; }, status => { if (status.chart) (m.charts ||= []).push(status.chart); else if (status.done) { m.steps ||= []; m.steps.push(status.text); } else appState.tutorStatus = status.text; });
     if (!m.content) m.content = full || '(No answer.)';
     return true;
   } catch (error) {

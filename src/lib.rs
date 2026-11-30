@@ -5,12 +5,14 @@ mod api;
 mod chatgpt;
 mod local_ai;
 pub use api::request_body;
+mod cad;
 mod exercise;
 mod habits;
 mod offline;
 mod project;
 mod prompts;
 mod storage;
+pub mod telemetry;
 
 use serde_json::{json, Value};
 use std::{
@@ -403,21 +405,196 @@ pub(crate) fn clean_lesson(l: &Value, lid: &str, files: &[String]) -> Value {
         "concepts":strs(&l["concepts"],8),"tasks":strs(&l["tasks"],15),"done":strs(&l["done"],8),
         "query":cap(&if truth(&l["query"]) {text(&l["query"])}else{string(&l["title"])},200),"lookups":strs(&l["lookups"],4),
         "files":strs(&l["files"],6).into_iter().filter(|f|files.contains(f)).collect::<Vec<_>>(),"warn":cap(&string(&l["warn"]),600),
-        "charts":clean_charts(&l["charts"])})
+        "charts":clean_charts(&l["charts"]),"visuals":clean_visuals(&l["visuals"])})
 }
-// Graphs drawn on the lesson page: at most 3, each with 2 to 24 points and 1 to 4 series of that length.
-pub(crate) fn clean_charts(v: &Value) -> Vec<Value> {
-    list(v).iter().filter(|c| c.is_object()).take(3).filter_map(|c| {
-        let labels: Vec<String> = strs(&c["labels"], 24).iter().map(|s| cap(s, 40)).collect();
-        let series: Vec<Value> = list(&c["series"]).iter().filter(|s| s.is_object()).take(4)
-            .filter_map(|s| {
-                let values: Vec<f64> = list(&s["values"]).iter().filter_map(|x| x.as_f64().filter(|f| f.is_finite())).take(24).collect();
-                (values.len() == labels.len()).then(|| json!({"name":cap(&string(&s["name"]),80),"values":values}))
+// Diagrams lay out nodes and edges; players step through frames of a data structure; a trace runs Python and steps through it.
+pub(crate) const DIAGRAM_KINDS: [&str; 6] = ["flowchart", "sequence", "class", "er", "state", "architecture"];
+pub(crate) const VISUAL_KINDS: [&str; 14] = ["flowchart", "sequence", "class", "er", "state", "architecture", "array", "list", "tree", "graph", "stack", "queue", "hashmap", "trace"];
+pub(crate) const SHAPES: [&str; 5] = ["box", "round", "diamond", "cylinder", "circle"];
+pub(crate) fn clean_visuals(v: &Value) -> Vec<Value> {
+    list(v).iter().filter(|c| c.is_object()).take(2).filter_map(clean_visual).collect()
+}
+// Data only, drawn by Visual.svelte. Ids are unique, edges and marks name known ids, a trace's notes name real lines.
+pub(crate) fn clean_visual(c: &Value) -> Option<Value> {
+    let kind = c["kind"].as_str().filter(|k| VISUAL_KINDS.contains(k))?.to_string();
+    let one = |v: &Value, all: &[&str], or: &str| v.as_str().filter(|s| all.contains(s)).unwrap_or(or).to_string();
+    let id = |v: &Value| cap(&string(v), 40);
+    let nodes_of = |v: &Value, most: usize, full: bool| -> Vec<Value> {
+        let mut seen = HashSet::new();
+        list(v).iter().filter_map(|n| {
+            let i = id(&n["id"]);
+            (!i.is_empty() && seen.insert(i.clone())).then(|| if full {
+                json!({"id":i,"label":cap(&string(&n["label"]),80),"group":cap(&string(&n["group"]),40),"shape":one(&n["shape"],&SHAPES,"box"),
+                    "fields":strs(&n["fields"],12).iter().map(|f| cap(f,60)).collect::<Vec<_>>()})
+            } else {
+                json!({"id":i,"label":cap(&string(&n["label"]),40)})
             })
-            .collect();
-        (labels.len() >= 2 && !series.is_empty()).then(|| json!({"title":cap(&string(&c["title"]),200),"kind":if c["kind"]=="bar"{"bar"}else{"line"},
-            "x":cap(&string(&c["x"]),80),"y":cap(&string(&c["y"]),80),"labels":labels,"series":series,"note":cap(&string(&c["note"]),600)}))
-    }).collect()
+        }).take(most).collect()
+    };
+    let edges_of = |v: &Value, nodes: &[Value], most: usize| -> Vec<Value> {
+        let known = |x: &str| nodes.iter().any(|n| n["id"] == x);
+        list(v).iter().filter_map(|e| {
+            let (f, t) = (id(&e["from"]), id(&e["to"]));
+            (known(&f) && known(&t)).then(|| json!({"from":f,"to":t,"label":cap(&string(&e["label"]),60)}))
+        }).take(most).collect()
+    };
+    let mut out = json!({"title":cap(&string(&c["title"]),200),"kind":kind,"note":cap(&string(&c["note"]),600),"nodes":[],"edges":[],"frames":[],"code":"","notes":[]});
+    if DIAGRAM_KINDS.contains(&kind.as_str()) {
+        let nodes = nodes_of(&c["nodes"], 30, true);
+        if nodes.is_empty() { return None; }
+        out["edges"] = json!(edges_of(&c["edges"], &nodes, 60));
+        out["nodes"] = json!(nodes);
+    } else if kind == "trace" {
+        let code = string(&c["code"]);
+        let lines = code.lines().count();
+        if code.trim().is_empty() || code.len() > 4000 || lines > 80 { return None; }
+        out["notes"] = json!(list(&c["notes"]).iter().filter_map(|n| {
+            let line = n["line"].as_u64().filter(|l| (1..=lines as u64).contains(l))?;
+            Some(json!({"line":line,"note":cap(&string(&n["note"]),300)}))
+        }).take(40).collect::<Vec<_>>());
+        out["code"] = json!(code);
+        if let Some(r) = clean_run(&c["run"]) { out["run"] = r; }
+    } else {
+        let frames: Vec<Value> = list(&c["frames"]).iter().filter(|f| f.is_object()).take(30).map(|f| {
+            let nodes = nodes_of(&f["nodes"], 40, false);
+            let known = |x: &str| nodes.iter().any(|n| n["id"] == x);
+            let marks: Vec<Value> = list(&f["marks"]).iter().filter_map(|m| {
+                let (i, color) = (id(&m["id"]), one(&m["color"], &CHART_COLORS, ""));
+                (known(&i) && !color.is_empty()).then(|| json!({"id":i,"color":color}))
+            }).take(40).collect();
+            let pointers: Vec<Value> = list(&f["pointers"]).iter().filter_map(|p| {
+                let (name, at) = (cap(&string(&p["name"]), 20), id(&p["at"]));
+                (!name.is_empty() && known(&at)).then(|| json!({"name":name,"at":at}))
+            }).take(8).collect();
+            json!({"note":cap(&string(&f["note"]),300),"edges":edges_of(&f["edges"],&nodes,60),"marks":marks,"pointers":pointers,"nodes":nodes})
+        }).collect();
+        if !frames.iter().any(|f| !list(&f["nodes"]).is_empty()) { return None; }
+        out["frames"] = json!(frames);
+    }
+    Some(out)
+}
+// A trace the app ran itself (exercise::trace_python), kept with the visual so a saved chat replays without running again.
+pub(crate) fn clean_run(r: &Value) -> Option<Value> {
+    let steps: Vec<Value> = list(&r["steps"]).iter().take(400).filter_map(|s| {
+        let mut o = json!({"line":s["line"].as_u64()?,"stack":strs(&s["stack"],20).iter().map(|x| cap(x,60)).collect::<Vec<_>>(),
+            "vars":list(&s["vars"]).iter().take(15).filter_map(|v| Some(json!([cap(v.get(0)?.as_str()?,40),cap(v.get(1)?.as_str()?,80)]))).collect::<Vec<_>>(),
+            "out":s["out"].as_u64().unwrap_or(0)});
+        if let Some(x) = s["ret"].as_str() { o["ret"] = json!(cap(x, 80)); }
+        Some(o)
+    }).collect();
+    if steps.is_empty() && string(&r["error"]).is_empty() { return None; }
+    Some(json!({"steps":steps,"output":cap(&string(&r["output"]),3000),"error":cap(&string(&r["error"]),400),
+        "error_line":r["error_line"].as_u64(),"truncated":r["truncated"]==true}))
+}
+pub(crate) const CHART_KINDS: [&str; 17] = ["line", "area", "bar", "hbar", "stacked", "combo", "waterfall", "funnel", "donut", "kpi", "bullet", "scatter", "heatmap", "treemap", "sankey", "gantt", "candlestick"];
+pub(crate) const CHART_ROLES: [&str; 5] = ["actual", "plan", "forecast", "previous", "other"];
+// Names only: the page maps each to a palette colour checked for contrast. "" lets the page colour by role.
+pub(crate) const CHART_COLORS: [&str; 13] = ["", "accent", "ink", "good", "bad", "warn", "muted", "c1", "c2", "c3", "c4", "c5", "c6"];
+const POINT_FIELDS: [&str; 11] = ["x", "y", "size", "value", "target", "low", "high", "open", "close", "start", "end"];
+// Graphs drawn on the lesson page, at most 3. Series kinds need 2 to 24 labels and series of that length; point kinds need
+// points carrying the fields their kind draws; sankey needs links without a cycle. Anything else is dropped.
+pub(crate) fn clean_charts(v: &Value) -> Vec<Value> {
+    list(v).iter().filter(|c| c.is_object()).take(3).filter_map(clean_chart).collect()
+}
+pub(crate) fn clean_chart(c: &Value) -> Option<Value> {
+    // The tutor's diagrams, players and traces ride in the same list as its charts.
+    if c["kind"].as_str().is_some_and(|k| VISUAL_KINDS.contains(&k)) { return clean_visual(c); }
+    let one = |v: &Value, all: &[&str], or: &str| v.as_str().filter(|s| all.contains(s)).unwrap_or(or).to_string();
+    let num = |v: &Value| v.as_f64().filter(|f| f.is_finite());
+    // An unknown kind is drawn as plain bars.
+    let kind = one(&c["kind"], &CHART_KINDS, "bar");
+    let labels: Vec<String> = strs(&c["labels"], 24).iter().map(|s| cap(s, 40)).collect();
+    let most = match kind.as_str() { "waterfall" | "funnel" | "donut" => 1, "kpi" => 4, _ => 6 };
+    let series: Vec<Value> = list(&c["series"]).iter().filter(|s| s.is_object()).filter_map(|s| {
+        let values: Vec<f64> = list(&s["values"]).iter().filter_map(num).take(24).collect();
+        (values.len() == labels.len()).then(|| json!({"name":cap(&string(&s["name"]),80),"role":one(&s["role"],&CHART_ROLES,"actual"),
+            "as":one(&s["as"],&["bar","line","area"],"bar"),"color":one(&s["color"],&CHART_COLORS,""),"values":values}))
+    }).take(most).collect();
+    let points: Vec<Value> = list(&c["points"]).iter().filter(|p| p.is_object()).filter_map(|p| {
+        let mut o = json!({"label":cap(&string(&p["label"]),60),"group":cap(&string(&p["group"]),60)});
+        for k in POINT_FIELDS { o[k] = num(&p[k]).map_or(Value::Null, |f| json!(f)); }
+        let has = |ks: &[&str]| ks.iter().all(|k| o[*k].is_number());
+        let named = !string(&o["label"]).is_empty();
+        let ok = match kind.as_str() {
+            "bullet" => has(&["value"]) && named,
+            "scatter" => has(&["x", "y"]),
+            "heatmap" => has(&["value"]) && named && !string(&o["group"]).is_empty(),
+            "treemap" => named && o["value"].as_f64().is_some_and(|v| v > 0.),
+            "gantt" => has(&["start", "end"]) && named && o["end"].as_f64() > o["start"].as_f64(),
+            "candlestick" => has(&["open", "high", "low", "close"]) && named,
+            _ => false,
+        };
+        ok.then_some(o)
+    }).take(60).collect();
+    let links: Vec<Value> = list(&c["links"]).iter().filter_map(|l| {
+        let (from, to) = (cap(&string(&l["from"]), 60), cap(&string(&l["to"]), 60));
+        let value = num(&l["value"]).filter(|v| *v > 0.)?;
+        (!from.is_empty() && !to.is_empty() && from != to).then(|| json!({"from":from,"to":to,"value":value}))
+    }).take(40).collect();
+    let ok = match kind.as_str() {
+        "bullet" | "scatter" | "heatmap" | "treemap" | "gantt" | "candlestick" => !points.is_empty(),
+        "sankey" => !links.is_empty() && acyclic(&links),
+        _ => labels.len() >= 2 && !series.is_empty(),
+    };
+    if !ok { return None; }
+    let size = labels.len().max(points.len());
+    let highlight: Vec<Value> = list(&c["highlight"]).iter().filter_map(|h| {
+        let (s, i) = (num(&h["series"])? as usize, num(&h["index"])? as usize);
+        let color = one(&h["color"], &CHART_COLORS, "");
+        (!color.is_empty() && i < size && s < series.len().max(1)).then(|| json!({"series":s,"index":i,"color":color}))
+    }).take(12).collect();
+    let mut out = json!({"title":cap(&string(&c["title"]),200),"kind":kind,"x":cap(&string(&c["x"]),80),"y":cap(&string(&c["y"]),80),
+        "unit":cap(&string(&c["unit"]),12),"labels":labels,"series":series,"points":points,"links":links,"highlight":highlight,
+        "compare":one(&c["compare"],&["plan","previous","forecast"],""),"note":cap(&string(&c["note"]),600)});
+    if let Some(m) = clean_model(&c["model"]) { out["model"] = m; }
+    Some(out)
+}
+// A sankey layout loops forever on a cycle: keep peeling links whose source nothing flows into; a cycle never empties.
+fn acyclic(links: &[Value]) -> bool {
+    let mut left: Vec<(&str, &str)> = links.iter().map(|l| (l["from"].as_str().unwrap_or(""), l["to"].as_str().unwrap_or(""))).collect();
+    loop {
+        let before = left.len();
+        let targets: Vec<&str> = left.iter().map(|l| l.1).collect();
+        left.retain(|l| targets.contains(&l.0));
+        if left.is_empty() { return true; }
+        if left.len() == before { return false; }
+    }
+}
+// A chart's live version: sliders over named inputs and formulas the page evaluates with its own arithmetic parser.
+// This only bounds the shape; any model the page cannot parse falls back to the chart's fixed series.
+fn clean_model(m: &Value) -> Option<Value> {
+    let name = |v: &Value| v.as_str().filter(|s| matches(r"^[A-Za-z_][A-Za-z0-9_]{0,30}$", s)).map(str::to_string);
+    let formula = |v: &Value| v.as_str().filter(|s| !s.trim().is_empty() && s.len() <= 300 && matches(r"^[A-Za-z0-9_ .+\-*/^(),]+$", s)).map(str::to_string);
+    let num = |v: &Value| v.as_f64().filter(|f| f.is_finite());
+    let x = name(&m["x"])?;
+    let (from, to) = (num(&m["from"])?, num(&m["to"])?);
+    if from >= to { return None; }
+    let mut inputs: Vec<Value> = Vec::new();
+    for i in list(&m["inputs"]).iter().take(5) {
+        let (Some(n), Some(lo), Some(hi), Some(step)) = (name(&i["name"]), num(&i["min"]), num(&i["max"]), num(&i["step"])) else { continue };
+        if lo >= hi || step <= 0. || n == x || inputs.iter().any(|o| o["name"] == n) { continue; }
+        let value = num(&i["value"]).unwrap_or(lo).clamp(lo, hi);
+        inputs.push(json!({"name":n,"label":cap(&string(&i["label"]),80),"min":lo,"max":hi,"step":step,"value":value}));
+    }
+    let lines: Vec<Value> = list(&m["lines"]).iter().take(4)
+        .filter_map(|l| Some(json!({"name":cap(&string(&l["name"]),80),"formula":formula(&l["formula"])?}))).collect();
+    if inputs.is_empty() || lines.is_empty() { return None; }
+    let p = &m["predict"];
+    let predict = (|| {
+        let set: Vec<Value> = list(&p["set"]).iter().filter_map(|s| {
+            let n = name(&s["name"])?;
+            let i = inputs.iter().find(|i| i["name"] == n)?;
+            Some(json!({"name":n,"value":num(&s["value"])?.clamp(i["min"].as_f64()?, i["max"].as_f64()?)}))
+        }).take(5).collect();
+        let q = cap(&string(&p["question"]), 400);
+        // expect is the AI's own answer; the page shows `working` only when it agrees with the formula.
+        let expect = p["expect"].as_str().filter(|e| ["up", "down", "same"].contains(e)).unwrap_or("");
+        (!set.is_empty() && !q.is_empty()).then(|| Some(json!({"question":q,"set":set,"outcome":formula(&p["outcome"])?,"label":cap(&string(&p["label"]),80),
+            "expect":expect,"working":cap(&string(&p["working"]),600)})))?
+    })();
+    // at: the input that marks where the learner is now on the x axis, measured from the mark as `gap`.
+    let at = name(&m["at"]).filter(|a| inputs.iter().any(|i| i["name"] == *a)).unwrap_or_default();
+    Some(json!({"inputs":inputs,"x":x,"from":from,"to":to,"lines":lines,"mark":cap(&string(&m["mark"]),40),"at":at,"gap":cap(&string(&m["gap"]),40),"predict":predict}))
 }
 // The stages of a long roadmap: about a month each, shown above their phases.
 pub(crate) fn clean_stages(v: &Value) -> Vec<Value> {

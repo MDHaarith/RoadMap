@@ -54,7 +54,7 @@
     const a = (e.target as Element).closest<HTMLAnchorElement>('a[href]');
     // Back links return to the screen you came from; their href is only the fallback when the app has no earlier screen.
     // New roadmap is not a hash route, so its cancel link keeps going to the library.
-    if (a?.classList.contains('back-map') && a.id !== 'cancel-new' && e.button === 0) { e.preventDefault(); goBack(a.getAttribute('href')!); return; }
+    if ((a?.classList.contains('back-map') || a?.hasAttribute('data-back')) && a.id !== 'cancel-new' && e.button === 0) { e.preventDefault(); goBack(a.getAttribute('href')!); return; }
     // In `tauri dev` the app itself is served over http, so its own links must stay in the window.
     if (!a || !/^https?:/i.test(a.href) || a.origin === location.origin) return;
     e.preventDefault(); void openUrl(a.href).catch(error => toast(message(error)));
