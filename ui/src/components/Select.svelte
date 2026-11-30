@@ -69,7 +69,7 @@
 <svelte:window onpointerdown={e => { if (open && !button.contains(e.target as Node) && !list?.contains(e.target as Node)) close(false); }} onresize={() => { if (open) position(); }} onblur={() => { if (open) close(false); }} />
 <button type="button" class="select-trigger" {id} {title} {disabled} aria-label={ariaLabel} aria-haspopup="listbox" aria-expanded={open} aria-controls={`${uid}-list`} bind:this={button} onclick={() => open ? close() : void show()} onkeydown={keyboard}>
   <span>{options.find(o => o.value === value)?.label || value}</span>
-  <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+  <Icon name="down" />
 </button>
 {#if open}
   <div use:portal bind:this={list} id={`${uid}-list`} class="menu-list select-list stagger" class:above transition:drop role="listbox" tabindex="-1" aria-label={ariaLabel} aria-labelledby={ariaLabel ? undefined : id} aria-busy={loading} aria-activedescendant={!loading && options[active] ? `${uid}-${active}` : undefined} onkeydown={keyboard} onfocusout={e => { if (open && !list?.contains(e.relatedTarget as Node) && e.relatedTarget !== button) close(false); }} style:left={`${left}px`} style:top={above ? 'auto' : `${edge}px`} style:bottom={above ? `${edge}px` : 'auto'} style:width={`${width}px`} style:max-height={`${height}px`}>

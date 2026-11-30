@@ -46,6 +46,9 @@ async fn chat_stream(
             &mut |text, done| {
                 let _ = on_status.send(serde_json::json!({"text":text,"done":done}));
             },
+            &mut |chart| {
+                let _ = on_status.send(serde_json::json!({"text":"","done":false,"chart":chart}));
+            },
         )
     })
     .await
@@ -107,6 +110,7 @@ fn main() {
                     .map(|path| path.to_string_lossy().into_owned())
                     .unwrap_or_default()
             })?;
+            roadmap_app::telemetry::start(&roadmap);
             let _ = player::VIDEOS.set(roadmap.data.join("videos"));
             // Points Claude Code, Codex, OpenCode and the other AI tools here at this copy's MCP server.
             let data = roadmap.data.clone();

@@ -356,6 +356,7 @@ mark { background: #fff1a8; color: inherit; border-radius: 3px; padding: 0 1px; 
 .needs label input { margin-top: 2px; }
 .needs label b { font-weight: 550; display: block; }
 .needs small { display: block; color: var(--muted); }
+.needs .guide { display: inline-block; margin-top: 2px; }
 .side-title { margin: 0 0 var(--s2) var(--s3); }
 .phase-index { display: grid; gap: 1px; }
 .phase-index a { display: flex; align-items: center; gap: var(--s2); padding: 6px var(--s3); border-radius: var(--r-sm); color: var(--ink-2); font-size: var(--t-sm); line-height: 1.35; }
@@ -1130,7 +1131,7 @@ code { font-size: max(11px, .9em); }
 @keyframes route-grow { from { transform: scaleY(0); } }
 @keyframes stop-appear { from { opacity: 0; transform: scale(.65); } }
 @keyframes ring-pulse { from { opacity: .7; transform: scale(1); } to { opacity: 0; transform: scale(1.8); } }
-@keyframes draw-check { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes draw-check { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
 @keyframes step-forward { from { opacity: 0; transform: translateX(12px); } }
 @keyframes step-back { from { opacity: 0; transform: translateX(-12px); } }
 @keyframes completion-travel { 0% { opacity: 0; transform: translateX(0); } 15%, 85% { opacity: 1; } 100% { opacity: 0; transform: translateX(88px); } }
@@ -1152,7 +1153,7 @@ details[open] > :not(summary) { animation: arrive var(--motion-enter) var(--moti
 .route-stop, .lesson-steps .step-number { animation: stop-appear var(--motion-enter) var(--motion-mark-ease) calc(120ms + var(--row-order, 0) * 20ms) backwards; }
 .complete-mark, .route-item.done .route-stop { position: relative; }
 .complete-mark::after, .route-item.done .route-stop::after { content: ""; position: absolute; inset: -2px; border: 1px solid var(--success); border-radius: 50%; pointer-events: none; opacity: 0; animation: ring-pulse var(--motion-slow) var(--motion-ease); }
-.complete-mark .check-mark path, .route-item.done .check-mark path { stroke-dasharray: 1; animation: draw-check var(--motion-slow) var(--motion-ease) backwards; }
+.complete-mark .check-mark, .route-item.done .check-mark { animation: draw-check var(--motion-slow) var(--motion-ease) backwards; }
 .stagger > :nth-child(-n+10) { animation: arrive var(--motion-enter) var(--motion-ease) calc(var(--row-order, 0) * 20ms) backwards; }
 .stagger > :nth-child(1), .lesson-steps > :nth-child(1) { --row-order: 0; }
 .stagger > :nth-child(2), .lesson-steps > :nth-child(2) { --row-order: 1; }
