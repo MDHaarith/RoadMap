@@ -2686,6 +2686,8 @@ fn visuals_are_cleaned() {
     assert_eq!(clean_lesson(&json!({"title":"T","visuals":[diagram, player, trace]}), "1.1", &[])["visuals"].as_array().unwrap().len(), 2);
 }
 
+// The stubs are shell scripts, so this runs where those can run.
+#[cfg(unix)]
 #[test]
 fn a_python_stub_is_skipped_for_the_real_one() {
     use std::os::unix::fs::PermissionsExt;
