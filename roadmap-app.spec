@@ -1,5 +1,5 @@
 Name:           roadmap-app
-Version:        1.0.3
+Version:        1.0.4
 Release:        1%{?dist}
 Summary:        Learn anything by doing: AI-built courses with free YouTube lessons
 # No licence chosen yet. Replace before sharing the package.
