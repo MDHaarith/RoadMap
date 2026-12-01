@@ -2344,7 +2344,12 @@ fn exercise_timeout_leaves_nothing_running() {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn exercise_limits_off_linux() {
-    let py = run_code("python", "def double(x):\n    return x * 2\n", Some("from main import double\nassert double(4) == 8\nprint('All tests passed')\n")).unwrap();
+    // The 10-second limit is wall time: on CI's Windows machine the first Python start (cold, virus-scanned) while the
+    // other tests run in parallel can pass it, so warm Python up and give the ordinary exercise one more go after a timeout.
+    let _ = std::process::Command::new("python").args(["-c", "pass"]).output();
+    let ordinary = || run_code("python", "def double(x):\n    return x * 2\n", Some("from main import double\nassert double(4) == 8\nprint('All tests passed')\n")).unwrap();
+    let mut py = ordinary();
+    if text(&py["output"]).contains("Stopped: ran longer") { py = ordinary(); }
     assert_eq!((&py["ok"], text(&py["output"]).trim()), (&json!(true), "All tests passed"), "{py}");
     // Writing past 64 MB is stopped while the program is still going.
     let disk = run_code("python", "import time\nf = open('big', 'wb')\nfor _ in range(300):\n    f.write(b'0' * (1 << 20)); f.flush(); time.sleep(0.01)\ntime.sleep(30)\n", None).unwrap();
