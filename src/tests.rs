@@ -704,7 +704,11 @@ fn python_spec_end_to_end() {
         json!({})
     );
     twin["phases"][0]["lessons"][0]["concepts"][0] = json!("Hydration: water to flour");
-    app.save(&twin).unwrap();
+    {
+        // The GET above started a video search for this roadmap; under the lock its save cannot overwrite this one.
+        let _guard = app.lock.lock().unwrap();
+        app.save(&twin).unwrap();
+    }
     let mut source = app.load(&cid).unwrap();
     source["phases"][0]["lessons"][0]["concepts"] =
         json!(["hydration: the ratio of water to flour"]);
