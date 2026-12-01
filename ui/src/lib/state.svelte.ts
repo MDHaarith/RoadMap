@@ -10,6 +10,8 @@ export const appState = $state({
   course: null as Course | null,
   current: null as Lesson | null,
   screen: 'loading', error: '', routeVersion: 0,
+  // Counts screens put up by route(); App remounts the screen when it changes. routeVersion counts route starts.
+  page: 0,
   openVideo: undefined as string | undefined, library: [] as LibraryCourse[], config: {} as Settings,
   review: { count: 0, questions: [] } as ReviewData,
   // Today's steps toward the daily goal and the streak, for the home page.
@@ -133,7 +135,9 @@ export async function loadLibrary() {
     api<LibraryCourse[]>('GET', 'api/courses'), api<Settings>('GET', 'api/settings'), api<ReviewData>('GET', 'api/review'), api<Activity>('GET', 'api/activity'),
   ]);
   if (version !== appState.routeVersion) return;
-  appState.library = list; appState.config = cfg; appState.review = review; appState.activity = activity; appState.screen = 'library';
+  appState.library = list; appState.config = cfg; appState.review = review; appState.activity = activity;
+  // A refresh while the library is up updates it in place.
+  if (appState.screen !== 'library') { appState.course = null; appState.current = null; show('library'); }
   // ChatGPT model names come from the server, so load them early: the tutor then shows "GPT-5.6 Terra", not the raw id.
   if (cfg.base === 'codex') void loadModels();
 }
@@ -156,14 +160,18 @@ export function goBack(parent: string) {
 }
 // Swap the current entry instead of adding one, so Back never lands on a page that sends you forward again.
 export function redirect(hash: string) { history.replaceState(history.state, '', hash); here = norm(location.hash); void route(); }
+/** Puts a new screen up. The page counter remounts it, so it starts fresh and plays its entry animation once. */
+function show(screen: string) {
+  if (screen !== 'error') appState.error = '';
+  appState.screen = screen; appState.page++;
+}
 export async function route() {
   const version = ++appState.routeVersion;
-  appState.screen = 'loading';
-  appState.current = null;
-  await flushSave();
-  if (version !== appState.routeVersion) return;
-  appState.error = '';
+  // The screen you are on stays until the next one is ready, so a quick switch is one swap, not a flash of the loading shell.
+  const slow = setTimeout(() => { if (version === appState.routeVersion) { appState.current = null; show('loading'); } }, 150);
   try {
+    await flushSave();
+    if (version !== appState.routeVersion) return;
     const [, a, rawId, rawLid, rawX] = location.hash.split('/');
     if (a === 'c' && rawId) {
       const id = decodeURIComponent(rawId);
@@ -172,18 +180,17 @@ export async function route() {
         if (version !== appState.routeVersion) return;
         appState.course = normalize(c);
       }
-      if (rawLid === 'exam') { appState.examStage = Number(rawX); appState.screen = 'exam'; }
-      else if (rawLid) { appState.current = lessons(appState.course!).find(l => l.id === decodeURIComponent(rawLid)) || null; appState.screen = 'lesson'; }
-      else appState.screen = 'overview';
+      if (rawLid === 'exam') { appState.examStage = Number(rawX); show('exam'); }
+      else if (rawLid) { appState.current = lessons(appState.course!).find(l => l.id === decodeURIComponent(rawLid)) || null; show('lesson'); }
+      else { appState.current = null; show('overview'); }
       return;
     }
-    appState.course = null;
-    if (a === 'settings' || a === 'review' || a === 'mistakes' || a === 'search' || a === 'import' || a === 'progress' || a === 'usage') appState.screen = a;
+    if (a === 'settings' || a === 'review' || a === 'mistakes' || a === 'search' || a === 'import' || a === 'progress' || a === 'usage') { appState.course = null; appState.current = null; show(a); }
     else await loadLibrary();
   } catch (error) {
     if (version !== appState.routeVersion) return;
-    appState.course = null; appState.error = message(error); appState.screen = 'error';
-  }
+    appState.course = null; appState.current = null; appState.error = message(error); show('error');
+  } finally { clearTimeout(slow); }
 }
 export async function openIdeas(keep = false) {
   if (appState.ideasOpen) { if (!keep) appState.ideasOpen = false; return; }

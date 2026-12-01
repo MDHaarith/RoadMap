@@ -75,8 +75,8 @@ jobs:
       # The key has no password; an empty value stops the signer from asking for one.
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
       VERSION: ${{ needs.plan.outputs.version }}
-      # PostHog's write-only project key for anonymous statistics; without it the build sends nothing.
-      ROADMAP_POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
+      # Where anonymous statistics go (telemetry-worker/); builds without it send nothing.
+      ROADMAP_TELEMETRY_URL: https://roadmap-telemetry.mohamedhaarith239.workers.dev/e
     steps:
       - uses: actions/checkout@v4
         with:

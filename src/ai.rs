@@ -182,7 +182,7 @@ pub(crate) fn size_rule(size: &str) -> (bool, &'static str) {
     }
 }
 fn needs_schema(staged: bool) -> Value {
-    let mut n = json!({"name":s(),"kind":{"type":"string","enum":["tool","part"]},"command":s(),"why":s()});
+    let mut n = json!({"name":s(),"kind":{"type":"string","enum":["tool","part"]},"command":s(),"why":s(),"url":s()});
     if staged {
         n["stage"] = json!({"type":"integer"});
     }
@@ -708,6 +708,7 @@ impl App {
         if !level.is_empty() {
             rows.push(format!("The level I picked: {level}"));
         }
+        rows.extend(self.about_learner());
         if !folder.is_empty() {
             rows.push(format!(
                 "The project's files: {}",
@@ -859,6 +860,8 @@ impl App {
         }
         // The topic group for anonymous statistics; see telemetry.rs.
         c["category"] = json!(crate::telemetry::category(&d["category"]));
+        // Written by this version's prompts, so it needs none of the update instructions.
+        c["upgraded"] = json!(UPGRADES.len());
         Ok(c)
     }
     // Writes the lessons of the phase holding `lid` that are still only a title and a goal.
@@ -1617,6 +1620,51 @@ impl App {
             }
             app.fetching.lock().unwrap_or_else(|e| e.into_inner()).remove(&cid);
         });
+    }
+    /// Applies, in the background, the update instructions in `UPGRADES` this roadmap has not had yet.
+    pub(crate) fn upgrade(self: &Arc<Self>, cid: String) {
+        let key = format!("upgrade/{cid}");
+        if !self.fetching.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()) {
+            return;
+        }
+        let app = self.clone();
+        std::thread::spawn(move || {
+            set_meter((cid.clone(), "use"));
+            // A failure (offline, signed out) leaves the count alone, so the next open tries again.
+            let _ = app.upgrade_inner(&cid);
+            app.fetching.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+        });
+    }
+    pub(crate) fn upgrade_inner(&self, cid: &str) -> Result<()> {
+        loop {
+            let c = self.load(cid)?;
+            let done = c["upgraded"].as_u64().unwrap_or(0) as usize;
+            let Some(&(field, key, note, log)) = UPGRADES.get(done) else { return Ok(()) };
+            // Each field the instructions may name has its own schema and cleaning; an empty field has nothing to fill in.
+            let filled = match field {
+                "needs" if !list(&c["needs"]).is_empty() => {
+                    let rows = format!("Course: {}\nSummary: {}\nInstruction: {note}\n{field}: {}", text(&c["title"]), text(&c["summary"]), c[field]);
+                    let shape = obj(json!({"items": needs_schema(c["stages"].is_array())}));
+                    Some(clean_needs(&parse(&self.llm(messages(UPGRADE_PROMPT, rows), "upgrade", shape)?, "the update")?["items"]))
+                }
+                _ => None,
+            };
+            let _guard = self.guard();
+            let mut c = self.load(cid)?;
+            if let Some(new) = filled {
+                let old = list(&c[field]).to_vec();
+                c[field] = json!(fill_missing(&old, &new, key));
+                // The update log, kept apart from the learner's own changes: what this update filled in, if anything.
+                let names: Vec<String> = old.iter().zip(list(&c[field])).filter(|(o, n)| o != n).map(|(o, _)| text(&o["name"])).collect();
+                if !names.is_empty() {
+                    let mut updates = list(&c["updates"]).to_vec();
+                    updates.push(json!({"day":self.today(),"note":log,"items":names}));
+                    c["updates"] = json!(updates);
+                }
+            }
+            c["upgraded"] = json!(done + 1);
+            self.save(&c)?;
+        }
     }
     /// Gives the lesson's videos picked before names existed a name in the course's terms. Returns the videos.
     pub(crate) fn name_videos(&self, cid: &str, lid: &Value) -> Result<Value> {
@@ -2607,6 +2655,18 @@ fn untouched(st: &Value, l: &Value) -> bool {
         && st["tests"].get(&lid).is_none()
 }
 // Removes every progress entry of a lesson id ("2.3" and "2.3#..."), so a lesson that later takes the same id starts clean.
+/// Keeps every item and value that is there and only adds `key` where an item lacks it, from the item at the same
+/// place with the same name. Ticks and other state point at items by position, so nothing is added, dropped or moved.
+pub(crate) fn fill_missing(old: &[Value], new: &[Value], key: &str) -> Vec<Value> {
+    old.iter().enumerate().map(|(i, o)| {
+        let mut o = o.clone();
+        let same = |n: &&Value| text(&n["name"]).to_lowercase() == text(&o["name"]).to_lowercase();
+        if let Some(v) = new.get(i).filter(same).map(|n| n[key].clone()).filter(|v| truth(v) && !truth(&o[key])) {
+            o[key] = v;
+        }
+        o
+    }).collect()
+}
 fn forget(c: &mut Value, lid: &str) {
     let prefix = format!("{lid}#");
     for (_, v) in c["state"].as_object_mut().into_iter().flatten() {

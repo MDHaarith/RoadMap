@@ -5,6 +5,7 @@ mod api;
 mod chatgpt;
 mod local_ai;
 pub use api::request_body;
+pub use local_ai::stop_opencode_server;
 mod cad;
 mod exercise;
 mod habits;
@@ -616,6 +617,11 @@ pub(crate) fn clean_needs(v: &Value) -> Vec<Value> {
             let cmd = string(&n["command"]);
             let mut o = json!({"name":cap(&text(&n["name"]),120),"kind":if n["kind"]=="tool"{"tool"}else{"part"},
                 "command":if matches(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]{0,39}$",&cmd){cmd}else{String::new()},"why":cap(&string(&n["why"]),300)});
+            // Only a plain https address becomes a link the learner can open.
+            let url = string(&n["url"]);
+            if matches(r#"^https://[^\s<>"'`]{4,400}$"#, &url) {
+                o["url"] = json!(url);
+            }
             // 1-based stage that first needs it; missing means stage 1.
             if let Some(k) = n["stage"].as_u64().filter(|k| (2..=12).contains(k)) {
                 o["stage"] = json!(k);

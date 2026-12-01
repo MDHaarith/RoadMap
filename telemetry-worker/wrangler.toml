@@ -1,0 +1,13 @@
+# Deploy: npx wrangler deploy (from this folder). The export key is a secret: npx wrangler secret put EXPORT_KEY
+name = "roadmap-telemetry"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+# The download website, the only page allowed to fetch /export from a browser.
+SITE = "https://mdhaarith.github.io"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "roadmap-telemetry"
+database_id = "a4c6c975-1e75-4968-8ca6-b2752752448c"

@@ -1,4 +1,5 @@
-//! Anonymous usage statistics and crash reports, sent to PostHog's EU cloud. On unless turned off in Settings.
+//! Anonymous usage statistics and crash reports, sent to Roadmap's own receiver (telemetry-worker/), where the
+//! owner downloads them as JSON from the website. On unless turned off in Settings.
 //! Only counts, model names, a topic category, the system and crash text leave the computer: never a roadmap,
 //! its title, a prompt, notes, chats or files.
 use crate::*;
@@ -8,12 +9,11 @@ pub(crate) const CATEGORIES: &[&str] = &[
     "Biology", "Medicine & Health", "Business", "Finance", "Design & Art", "Music", "Writing", "Cooking",
     "Sports & Fitness", "Crafts & Trades", "Other",
 ];
-// PostHog's write-only project key, set at build time; dev builds and tests have none and send nothing.
-const KEY: &str = match option_env!("ROADMAP_POSTHOG_KEY") {
-    Some(k) => k,
+// The receiver's address, set at build time by the release workflow; dev builds and tests have none and send nothing.
+const URL: &str = match option_env!("ROADMAP_TELEMETRY_URL") {
+    Some(u) => u,
     None => "",
 };
-const URL: &str = "https://eu.i.posthog.com/i/v0/e/";
 
 pub(crate) fn category(v: &Value) -> &'static str {
     CATEGORIES.iter().find(|c| v.as_str() == Some(**c)).copied().unwrap_or("Other")
@@ -25,7 +25,7 @@ fn post(body: &Value) {
 }
 impl App {
     pub(crate) fn telemetry_on(&self) -> bool {
-        !KEY.is_empty() && self.config()["telemetry"] != false
+        !URL.is_empty() && self.config()["telemetry"] != false
     }
     /// A random id made on the first run and never removed; only its hash is sent.
     pub(crate) fn install_id(&self) -> String {
@@ -42,9 +42,7 @@ impl App {
     fn event(&self, event: &str, mut props: Value) -> Value {
         props["os"] = json!(std::env::consts::OS);
         props["app_version"] = json!(env!("CARGO_PKG_VERSION"));
-        // Anonymous events: PostHog keeps no person profile for the id.
-        props["$process_person_profile"] = json!(false);
-        json!({"api_key":KEY,"event":event,"distinct_id":self.install_id(),"properties":props})
+        json!({"event":event,"install":self.install_id(),"time":chrono::Utc::now().to_rfc3339(),"props":props})
     }
     pub(crate) fn track(&self, event: &str, props: Value) {
         if self.telemetry_on() {
@@ -75,7 +73,7 @@ impl App {
         if !self.telemetry_on() {
             return;
         }
-        let body = self.event("$exception", json!({"$exception_list":[{"type":kind,"value":message,"mechanism":{"handled":false,"synthetic":false}}],"stack":stack}));
+        let body = self.event("crash", json!({"kind":kind,"message":message,"stack":stack}));
         // A panic on the main thread ends the app as soon as the hook returns, so it waits for the send.
         if wait { post(&body) } else { std::thread::spawn(move || post(&body)); }
     }

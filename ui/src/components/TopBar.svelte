@@ -9,6 +9,8 @@
   import { drop } from '../lib/motion';
   import { enc, href, marks, SEARCH_GROUPS } from '../lib/format';
   import type { LibraryCourse, ReviewData, SearchHit } from '../lib/types';
+  // First launch shows the setup full-window: the bar keeps only the drag area and window buttons.
+  let setup = $derived(!!appState.config.intro && appState.screen === 'library');
   let c = $derived(appState.course), ls = $derived(c ? lessons(c) : []), n = $derived(c ? ls.filter(l => c.state.done[l.id]).length : 0);
   let query = $state(''), menuOpen = $state(false), menuLoading = $state(false), menuError = $state(''), others = $state<LibraryCourse[]>([]);
   let maximized = $state(false), switcher: HTMLDivElement, menu = $state<HTMLDivElement>();
@@ -28,7 +30,7 @@
   });
   $effect(() => { appState.routeVersion; menuOpen = false; searchOpen = false; if (appState.screen === 'search') { try { query = decodeURIComponent(location.hash.split('/')[2] || ''); } catch { query = ''; } } });
   // Live results under the search box; Enter still opens the full results page.
-  let hits = $state<SearchHit[]>([]), searched = $state(''), searchOpen = $state(false), searchBox: HTMLFormElement;
+  let hits = $state<SearchHit[]>([]), searched = $state(''), searchOpen = $state(false), searchBox = $state<HTMLFormElement>();
   let searchTimer: ReturnType<typeof setTimeout> | undefined, searchSeq = 0;
   let groups = $derived(SEARCH_GROUPS.map(([kind, name]) => ({ name, items: hits.filter(h => h.kind === kind).slice(0, 4) })).filter(g => g.items.length));
   function liveSearch() {
@@ -39,7 +41,7 @@
     searchTimer = setTimeout(() => api<{ results: SearchHit[] }>('POST', 'api/search', { q }).then(r => { if (mine === searchSeq) { hits = r.results; searched = q; } }).catch(() => {}), 200);
   }
   function searchKeys(e: KeyboardEvent) {
-    const items = [...searchBox.querySelectorAll<HTMLElement>('.search-pop a, .search-pop button')], i = items.indexOf(document.activeElement as HTMLElement);
+    const items = [...searchBox!.querySelectorAll<HTMLElement>('.search-pop a, .search-pop button')], i = items.indexOf(document.activeElement as HTMLElement);
     if (e.key === 'Escape' && searchOpen) { e.preventDefault(); e.stopPropagation(); searchOpen = false; document.getElementById('q')?.focus(); }
     else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && searchOpen && items.length) { e.preventDefault(); items[(i + (e.key === 'ArrowUp' ? -1 : 1) + items.length + (i < 0 && e.key === 'ArrowUp' ? 1 : 0)) % items.length]?.focus(); }
   }
@@ -77,13 +79,14 @@
 </script>
 <svelte:window onkeydown={keyboard} onclick={e => { if (menuOpen && !switcher?.contains(e.target as Node)) closeSwitcher(); if (searchOpen && !searchBox?.contains(e.target as Node)) searchOpen = false; }} />
 <!-- Tauri’s drag region handles double-click maximization on each platform. -->
-<header class="top" data-tauri-drag-region>
+<header class="top" class:setup data-tauri-drag-region>
   <a class="brand" href="#/" aria-label="Roadmap library"><svg viewBox="0 0 34 40" fill="none" stroke="currentColor" stroke-width="4" aria-hidden="true"><path d="M8 33V24c0-8 18-2 18-11V7" /><circle cx="8" cy="33" r="4" fill="currentColor" /><path d="M22 7h8V1h-8z" fill="currentColor" /></svg>Roadmap</a>
   {#if c}<span class="crumb-sep" aria-hidden="true">/</span>{/if}
   <a id="ctitle" hidden={!c} href={c ? href(c.id) : '#/'}>{c?.title}</a>
   <div class="switcher" id="switcher" hidden={!c} bind:this={switcher}><button class="switch-toggle" id="switch-toggle" aria-haspopup="menu" aria-expanded={menuOpen} aria-controls="switch-menu" onclick={toggleSwitcher} onkeydown={e => { if (e.key === 'ArrowDown' && !menuOpen) { e.preventDefault(); void toggleSwitcher(); } }}><span>Switch</span><Icon name="down" /></button>{#if menuOpen}<div class="switch-menu stagger" id="switch-menu" role="menu" aria-label="Other active roadmaps" bind:this={menu} transition:drop>{#if menuLoading}<Skeleton kind="rows" />{:else if menuError}<p>{menuError} <button type="button" class="link" onclick={() => { menuOpen = false; void toggleSwitcher(); }}>Try again</button></p>{:else if !others.length}<p>No other active roadmaps.</p>{:else}{#each others as x}<a role="menuitem" tabindex="-1" href={href(x.id, x.next!.id)}><b>{x.title}</b><span>Next: {x.next!.title}</span></a>{/each}{/if}</div>{/if}</div>
   <span class="grow" data-tauri-drag-region></span><span class="meter" id="meter" hidden={!c} title="Lessons complete in this roadmap"><span class="bar"><i id="bar" style:width="100%" style:border-radius={`${999 / ((ls.length ? n / ls.length : 0) || 1)}px / 999px`} style:transform={`scaleX(${ls.length ? n / ls.length : 0})`}></i></span><span id="count">{n} / {ls.length}</span></span>
-  <form id="search" class="top-search" role="search" bind:this={searchBox} onfocusout={e => { if (!searchBox.contains(e.relatedTarget as Node)) searchOpen = false; }} onsubmit={e => { e.preventDefault(); if (query.trim()) { searchOpen = false; location.hash = '#/search/' + enc(query.trim()); } }}><label class="sr" for="q">Search lessons, notes, tutor chats and ideas</label><Icon name="search" /><input id="q" type="search" placeholder="Search" maxlength="100" autocomplete="off" aria-controls="search-pop" bind:value={query} oninput={liveSearch} onfocus={() => { if (query.trim()) { searchOpen = true; if (searched !== query.trim()) liveSearch(); } }} />
+  {#if !setup}
+  <form id="search" class="top-search" role="search" bind:this={searchBox} onfocusout={e => { if (!searchBox!.contains(e.relatedTarget as Node)) searchOpen = false; }} onsubmit={e => { e.preventDefault(); if (query.trim()) { searchOpen = false; location.hash = '#/search/' + enc(query.trim()); } }}><label class="sr" for="q">Search lessons, notes, tutor chats and ideas</label><Icon name="search" /><input id="q" type="search" placeholder="Search" maxlength="100" autocomplete="off" aria-controls="search-pop" bind:value={query} oninput={liveSearch} onfocus={() => { if (query.trim()) { searchOpen = true; if (searched !== query.trim()) liveSearch(); } }} />
     {#if searchOpen && query.trim()}<section class="search-pop" id="search-pop" aria-label="Search results" transition:drop>
       <p class="search-hint">Lessons, notes, tutor chats and ideas</p>
       {#if searched !== query.trim() && !hits.length}<span class="sk" style="display:block;height:10px;width:70%;margin:10px 8px"></span>
@@ -94,5 +97,6 @@
   <a class="top-link" href="#/review" title="Questions due for review today"><Icon name="review" /><span>Review</span><span class="count" class:zero={!appState.review.count}>{appState.review.count}</span></a>
   <button class="top-link" id="ideas-open" type="button" aria-expanded={appState.ideasOpen} aria-controls="ideas" onclick={() => openIdeas()}><Icon name="ideas" /><span>Ideas</span></button>
   <a class="top-link" href="#/settings" aria-label="Settings" title="Settings"><Icon name="settings" /></a>
+  {/if}
   <div class="window-controls">{#each ['minimize', 'maximize', 'close'] as action, i}{@const label = action === 'maximize' ? maximized ? 'Restore' : 'Maximise' : action === 'minimize' ? 'Minimise' : 'Close'}<button type="button" aria-label={label} title={label} onclick={() => windowAction(action as 'minimize' | 'maximize' | 'close')}><svg viewBox="0 0 16 16" aria-hidden="true"><path d={i === 0 ? 'M3 8h10' : i === 1 ? maximized ? 'M5 3h8v8M3 5h8v8H3z' : 'M3 3h10v10H3z' : 'M3 3l10 10M13 3L3 13'} /></svg></button>{/each}</div>
 </header>

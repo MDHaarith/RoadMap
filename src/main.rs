@@ -119,6 +119,8 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![api, chat_stream, updates::update_status, updates::update_check, updates::update_install])
-        .run(context)
-        .expect("run Roadmap");
+        .build(context)
+        .expect("run Roadmap")
+        // The hidden OpenCode server used for signing in stops with the app.
+        .run(|_, event| if let tauri::RunEvent::Exit = event { roadmap_app::stop_opencode_server() });
 }

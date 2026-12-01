@@ -105,6 +105,14 @@ impl FakeAI {
                     );
                     json!({"questions":[{"q":"Baked before?","options":["No, never","Yes",3]},{"q":"Used an oven?","options":["No, never","Yes"]},{"q":"","options":["x"]},{"q":"No options","options":[]}]})
                     .to_string()
+                } else if system.contains("made by an older version of Roadmap") {
+                    assert!(user.contains("Instruction: Each item now has a url") && user.contains("\"name\":\"Python 3\""), "{user}");
+                    // Tries to rewrite a value and to fill a renamed item, a bad link and an extra item: only the first url may land.
+                    json!({"items":[
+                        {"name":"python 3","kind":"tool","command":"python3","why":"Rewritten","url":"https://www.python.org/downloads/","stage":2},
+                        {"name":"Another thing","kind":"part","command":"","why":"","url":"https://example.com/x","stage":2},
+                        {"name":"Oven","kind":"part","command":"","why":"","url":"javascript:alert(1)","stage":2},
+                        {"name":"Extra","kind":"part","command":"","why":"","url":"https://example.com/extra","stage":2}]}).to_string()
                 } else if system.contains("You name the videos") {
                     assert!(user.contains("Lesson: Mix") && user.contains("0. Full lesson (Baker). Covers hydration."), "{user}");
                     json!({"names":["Mixing by hand", "extra"]}).to_string()
@@ -431,7 +439,7 @@ fn python_spec_end_to_end() {
     }
     assert_eq!(
         got,
-        json!({"base":ai.base,"model":"m","small":"","usage":{},"prices":{},"key_set":true,"theme":"dark","videos":{"style":"","length":"","lang":"","recent":""},"effort":"medium","damaged":0,"goal":3,"os":std::env::consts::OS,"unsandboxed":false,"telemetry":true})
+        json!({"base":ai.base,"model":"m","small":"","usage":{},"prices":{},"key_set":true,"theme":"dark","videos":{"style":"","length":"","lang":"","recent":""},"effort":"medium","damaged":0,"goal":3,"os":std::env::consts::OS,"unsandboxed":false,"telemetry":true,"profile":{"work":"","why":""},"intro":true})
     );
     assert_eq!(
         fs::metadata(&app.conf).unwrap().permissions().mode() & 0o777,
@@ -2850,7 +2858,7 @@ fn freecad_dxf_and_fab_files_are_read() {
 fn telemetry_keeps_the_install_id_and_logs_crashes_without_the_home_path() {
     let tmp = tempfile::tempdir().unwrap();
     let app = isolated_app(tmp.path());
-    // Tests are built without the PostHog key, so nothing is sent.
+    // Tests are built without the receiver's address, so nothing is sent.
     assert!(!app.telemetry_on());
     let home = tmp.path().to_string_lossy().into_owned();
     app.crash("panic", &format!("failed at {home}/x.rs"), "frame", false);
@@ -2867,4 +2875,66 @@ fn telemetry_keeps_the_install_id_and_logs_crashes_without_the_home_path() {
     app.log_time(90, "abcdef012345");
     let p = app.progress(&c);
     assert_eq!(p, json!({"category":"Music","lessons":2,"done":1,"percent":50,"completed":false,"hours":0.0,"days":3,"project":false}));
+}
+#[test]
+fn update_instructions_only_fill_in_what_an_older_roadmap_lacks() {
+    assert_eq!(clean_needs(&json!([{"name":"A","url":"http://x.org"},{"name":"B","url":"https://x.org/a b"},{"name":"C","url":"https://x.org/get"}]))
+        .iter().map(|n| n.get("url").cloned()).collect::<Vec<_>>(), vec![None, None, Some(json!("https://x.org/get"))]);
+    let ai = FakeAI::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let app = isolated_app(tmp.path());
+    app.write_config(&json!({"base":ai.base,"model":"m","key":"sk-test"})).unwrap();
+    let cid = "0123456789ad";
+    let needs = json!([
+        {"name":"Python 3","kind":"tool","command":"python3","why":"Runs the code","stage":2},
+        {"name":"Thing","kind":"part","command":"","why":""},
+        {"name":"Oven","kind":"part","command":"","why":"","url":"https://oven.example/kept"}]);
+    app.save(&json!({"id":cid,"title":"Bake","stages":[{"title":"S1"},{"title":"S2"}],"needs":needs,"phases":[{"lessons":[{"id":"1.1"}]}],"state":{"have":{"1":true}}})).unwrap();
+    app.upgrade_inner(cid).unwrap();
+    let c = app.load(cid).unwrap();
+    assert_eq!(c["upgraded"], json!(prompts::UPGRADES.len()));
+    let mut want = needs.clone();
+    want[0]["url"] = json!("https://www.python.org/downloads/");
+    assert_eq!(c["needs"], want);
+    assert_eq!(c["updates"], json!([{"day":app.today(),"note":prompts::UPGRADES[0].3,"items":["Python 3"]}]));
+    assert_eq!(c["state"]["have"], json!({"1":true}));
+    // Done once: opening it again asks the AI nothing.
+    let asked = ai.seen.lock().unwrap().len();
+    app.upgrade_inner(cid).unwrap();
+    assert_eq!(ai.seen.lock().unwrap().len(), asked);
+    // Nothing to fill in: counted as done without asking the AI.
+    app.save(&json!({"id":"0123456789ae","phases":[{"lessons":[{"id":"1.1"}]}]})).unwrap();
+    app.upgrade_inner("0123456789ae").unwrap();
+    assert_eq!((app.load("0123456789ae").unwrap()["upgraded"].clone(), ai.seen.lock().unwrap().len()), (json!(prompts::UPGRADES.len()), asked));
+}
+#[test]
+fn intro_shows_once_for_a_new_learner_and_its_answers_reach_the_ai() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = isolated_app(tmp.path());
+    let settings = |app: &Arc<App>| app.route("GET", "api/settings", &json!({})).unwrap();
+    assert_eq!(settings(&app)["intro"], true);
+    assert!(app.about_learner().is_none() && app.learned("", 10).unwrap().is_empty());
+    // Skipping saves an empty profile: the intro is done and the AI is told nothing.
+    app.route("PUT", "api/profile", &json!({})).unwrap();
+    assert_eq!((settings(&app)["intro"].clone(), app.about_learner()), (json!(false), None));
+    app.route("PUT", "api/profile", &json!({"work":"  Nurse ","why":"x".repeat(900)})).unwrap();
+    let s = settings(&app);
+    assert_eq!((s["profile"]["work"].as_str(), s["profile"]["why"].as_str().unwrap().chars().count()), (Some("Nurse"), 400));
+    assert!(app.learned("", 10).unwrap()[0].contains("works as or is: Nurse"));
+    // Someone with roadmaps from before the intro existed never sees it.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let old = isolated_app(tmp2.path());
+    old.save(&json!({"id":"0123456789ae","title":"Bake","phases":[]})).unwrap();
+    assert_eq!(settings(&old)["intro"], false);
+}
+
+#[test]
+fn opencode_sign_in_takes_only_known_services_and_picks_their_model() {
+    use crate::local_ai::*;
+    // Checked before OpenCode starts, so nothing runs for a bad id or attempt.
+    assert!(opencode_sign_in("anthropic").is_err());
+    assert!(opencode_sign_in_status("opencode", "../../config").is_err() && opencode_sign_in_cancel("xai", "con_1/x").is_err());
+    let ids = |l: &[&str]| l.iter().map(|m| json!({"id":m})).collect::<Vec<Value>>();
+    assert_eq!(default_model(&ids(&["opencode/big-pickle", "opencode/deepseek-v4-pro", "opencode/deepseek-v4.1-flash-free", "opencode/deepseek-v5-free", "openai/gpt-6"])), "opencode/deepseek-v5-free");
+    assert_eq!(default_model(&ids(&["opencode/big-pickle"])), OPENCODE_MODEL);
 }

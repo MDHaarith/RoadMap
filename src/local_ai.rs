@@ -10,7 +10,8 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 /// Used when no model is picked: free on OpenCode Zen.
-pub(crate) const OPENCODE_MODEL: &str = "opencode/big-pickle";
+/// The default model everywhere OpenCode is used: OpenCode Zen's free DeepSeek.
+pub(crate) const OPENCODE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
 const PREAMBLE: &str = "You are answering for Roadmap, a learning app. Do not use any tools, files or commands: everything you need is in this message. Reply with the answer only.";
 // Each run is a separate process; a roadmap's parallel jobs take turns three at a time.
 static RUNNING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -272,6 +273,130 @@ fn claude_aliases(help: &str) -> Vec<String> {
     }
     ids
 }
+// Signing in to OpenCode from the app's own screens: OpenCode's local server runs hidden and does the sign-in;
+// the learner only sees a code and a browser page.
+/// The sign-ins offered: OpenCode integration, its sign-in method, and the form answers that method needs.
+pub(crate) const OPENCODE_SIGN_INS: &[(&str, &str, &str)] = &[
+    ("opencode", "device", "{}"),
+    ("github-copilot", "device", r#"{"deploymentType":"github.com"}"#),
+    ("openai", "chatgpt-token-sharing", "{}"),
+    ("xai", "device", "{}"),
+];
+struct Serve { child: std::process::Child, port: u16, password: String, used: std::time::Instant }
+static SERVE: Mutex<Option<Serve>> = Mutex::new(None);
+/// Stops the hidden OpenCode server, if one runs. Called when the app quits and after ten idle minutes.
+pub fn stop_opencode_server() {
+    if let Some(mut s) = SERVE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = s.child.kill();
+        let _ = s.child.wait();
+    }
+}
+/// The hidden server's port and password, starting it when none runs.
+fn serve() -> Result<(u16, String)> {
+    let mut guard = SERVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut() {
+        if s.child.try_wait().is_ok_and(|done| done.is_none()) {
+            s.used = std::time::Instant::now();
+            return Ok((s.port, s.password.clone()));
+        }
+    }
+    let bin = program(crate::harness::find_opencode(), "OpenCode")?;
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| Error::bad(format!("Could not start OpenCode: {e}")))?;
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).map_err(|e| Error::bad(e.to_string()))?;
+    let password = bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // Started in the temp folder, so OpenCode does not take any project folder as its workspace.
+    let child = command(&bin).args(["serve", "--hostname", "127.0.0.1", "--port", &port.to_string()]).env("OPENCODE_SERVER_PASSWORD", &password)
+        .current_dir(std::env::temp_dir()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        .map_err(|e| Error::bad(format!("Could not start OpenCode: {e}")))?;
+    *guard = Some(Serve { child, port, password: password.clone(), used: std::time::Instant::now() });
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_secs(30));
+        let idle = SERVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.used.elapsed());
+        match idle {
+            None => return,
+            Some(t) if t > Duration::from_secs(600) => { stop_opencode_server(); return; }
+            _ => {}
+        }
+    });
+    Ok((port, password))
+}
+/// One call to the hidden server; its answers come wrapped in {"data": …}.
+fn oc(method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+    use base64::Engine;
+    let (port, password) = serve()?;
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).try_proxy_from_env(false).build();
+    let auth = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}")));
+    let req = agent.request(method, &format!("http://127.0.0.1:{port}{path}")).set("Authorization", &auth);
+    let res = match body { Some(b) => req.set("Content-Type", "application/json").send_string(&b.to_string()), None => req.call() };
+    let parse = |r: ureq::Response| r.into_string().ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+    match res {
+        Ok(r) => Ok(parse(r)["data"].take()),
+        Err(ureq::Error::Status(code, r)) => {
+            let v = parse(r);
+            Err(Error { status: if code == 404 { 404 } else { 400 }, message: format!("OpenCode: {}", if text(&v["message"]).is_empty() { format!("error {code}") } else { text(&v["message"]) }) })
+        }
+        Err(e) => Err(Error { status: 503, message: format!("OpenCode is not answering yet: {e}") }),
+    }
+}
+/// The services OpenCode is signed in to, as {id, name}.
+pub(crate) fn opencode_signed_in() -> Result<Value> {
+    // Sign-ins show only once OpenCode's plugins have loaded, which is when its own account's sign-in appears.
+    let all = wait_for(|| {
+        let all = oc("GET", "/api/integration", None)?;
+        let ready = list(&all).iter().any(|x| x["id"] == "opencode" && list(&x["methods"]).iter().any(|m| m["id"] == "device"));
+        if ready { Ok(all) } else { Err(Error { status: 503, message: "OpenCode is still starting. Try again in a moment.".into() }) }
+    })?;
+    Ok(json!(list(&all).iter().filter(|x| !list(&x["connections"]).is_empty()).map(|x| json!({"id":x["id"],"name":x["name"]})).collect::<Vec<_>>()))
+}
+/// OpenCode answers a few seconds after it starts, and loads its sign-in methods a moment later: retry until then.
+fn wait_for<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let start = std::time::Instant::now();
+    loop {
+        match f() {
+            Err(e) if (e.status == 503 || e.status == 404) && start.elapsed() < Duration::from_secs(45) => std::thread::sleep(Duration::from_millis(500)),
+            r => return r,
+        }
+    }
+}
+fn sign_in_of(id: &str) -> Result<&'static (&'static str, &'static str, &'static str)> {
+    OPENCODE_SIGN_INS.iter().find(|s| s.0 == id).ok_or_else(|| Error::bad("Unknown sign-in."))
+}
+/// Starts a sign-in: the page to open and the code to enter there.
+pub(crate) fn opencode_sign_in(id: &str) -> Result<Value> {
+    let (id, method, answer) = *sign_in_of(id)?;
+    wait_for(|| {
+        let has = list(&oc("GET", &format!("/api/integration/{id}"), None)?["methods"]).iter().any(|m| m["id"] == method);
+        if has { Ok(()) } else { Err(Error { status: 503, message: "OpenCode is still loading its sign-in methods. Try again in a moment.".into() }) }
+    })?;
+    let a = oc("POST", &format!("/api/integration/{id}/connect/oauth"), Some(json!({"methodID":method,"answer":serde_json::from_str::<Value>(answer)?})))?;
+    let url = text(&a["url"]);
+    if !matches(r"^https://", &url) || a["mode"] != "auto" {
+        return Err(Error::bad("OpenCode asked for a sign-in the app cannot finish here."));
+    }
+    // The code to type on the page, when the page asks for one ("Enter code: ABCD-EFGH").
+    let code = regex(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b").find(&text(&a["instructions"])).map(|m| m.as_str().to_string()).unwrap_or_default();
+    Ok(json!({"attempt":a["attemptID"],"url":url,"code":code}))
+}
+fn attempt_path(id: &str, attempt: &str) -> Result<String> {
+    let (id, _, _) = *sign_in_of(id)?;
+    if !matches(r"^con_[A-Za-z0-9]{1,60}$", attempt) { return Err(Error::bad("Unknown sign-in.")); }
+    Ok(format!("/api/integration/{id}/connect/oauth/{attempt}"))
+}
+/// pending, complete or failed (with OpenCode's message). A finished sign-in also picks that service's model.
+pub(crate) fn opencode_sign_in_status(id: &str, attempt: &str) -> Result<Value> {
+    let s = oc("GET", &attempt_path(id, attempt)?, None)?;
+    Ok(json!({"status":s["status"],"message":s["message"]}))
+}
+pub(crate) fn opencode_sign_in_cancel(id: &str, attempt: &str) -> Result<()> {
+    oc("DELETE", &attempt_path(id, attempt)?, None).map(|_| ())
+}
+/// The model setup picks, whichever service the learner signed in to: the free DeepSeek, as OpenCode lists it today.
+/// shortcut: "newest" is the last matching id in `opencode models`' sorted list; the learner can change it in Settings.
+pub(crate) fn default_model(models: &[Value]) -> String {
+    models.iter().map(|m| string(&m["id"])).rfind(|m| matches(r"^opencode/deepseek[\w.-]*-free$", m)).unwrap_or_else(|| OPENCODE_MODEL.into())
+}
+
 /// Whether something answers on Ollama's port; a short wait, since a closed port on Windows takes seconds to refuse.
 pub(crate) fn ollama_running() -> bool {
     std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 11434).into(), Duration::from_millis(250)).is_ok()
