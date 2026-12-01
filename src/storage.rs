@@ -97,7 +97,11 @@ impl App {
         Ok(c)
     }
     pub(crate) fn save(&self, c: &Value) -> Result<()> {
-        write_atomic(&self.path_of(&string(&c["id"]))?, &serde_json::to_vec(c)?)
+        let p = self.path_of(&string(&c["id"]))?;
+        // Two saves of the same size inside one clock tick keep the same modified time, so the cache cannot see the change itself.
+        write_atomic(&p, &serde_json::to_vec(c)?)?;
+        self.parsed.lock().unwrap_or_else(|e| e.into_inner()).remove(&p);
+        Ok(())
     }
     pub(crate) fn courses(&self) -> Result<Vec<Arc<Value>>> {
         let files = self.course_files()?;
