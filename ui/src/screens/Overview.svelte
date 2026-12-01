@@ -120,8 +120,17 @@
   let cur = $derived(c.stages?.length ? Math.min(picked ?? nextStage, c.stages.length - 1) : 0);
   let tabbed = $derived((c.stages?.length ?? 0) > 1);
   let tabsEl = $state<HTMLElement>(), stageDir = $state('');
+  let recentStages = $state<number[]>([]);
+  let mountedStages = $derived([cur, ...recentStages.filter(i => i !== cur && i < (c.stages?.length ?? 0))].sort((a, b) => a - b));
   // The next stage slides in from the side you moved toward.
-  function pickStage(k: number) { if (k !== cur) stageDir = k < cur ? 'step-back' : 'step-forward'; picked = k; }
+  function pickStage(k: number) {
+    if (k !== cur) {
+      stageDir = k < cur ? 'step-back' : 'step-forward';
+      // Reuse recently visited panels without mounting every stage when the roadmap opens.
+      recentStages = [cur, ...recentStages.filter(i => i !== cur && i !== k)].slice(0, 2);
+    }
+    picked = k;
+  }
   // Stage tabs: arrow keys, Home and End move and select at once (selection follows focus).
   function stageKeys(e: KeyboardEvent) {
     const n = c.stages!.length, k = ({ ArrowRight: cur + 1, ArrowLeft: cur - 1 + n, Home: 0, End: n - 1 } as Record<string, number>)[e.key];
@@ -131,22 +140,29 @@
   }
   // Keep the selected tab in view when the row scrolls; `container` limits the scroll to the row.
   $effect(() => { void cur; tabsEl?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest' } as ScrollIntoViewOptions); });
-  let shown = $derived(c.phases.map((p, i) => ({ p, i })).filter(x => !c.stages?.length || stageOf[x.i] === cur));
-  let stageLs = $derived(shown.flatMap(x => x.p.lessons));
-  let stageDone = $derived(stageLs.filter(l => c.state.done[l.id]).length);
+  let phasesByStage = $derived.by(() => {
+    const groups = new Map<number, { p: Course['phases'][number]; i: number }[]>();
+    c.phases.forEach((p, i) => {
+      const stage = c.stages?.length ? stageOf[i] : 0;
+      const phases = groups.get(stage);
+      if (phases) phases.push({ p, i });
+      else groups.set(stage, [{ p, i }]);
+    });
+    return groups;
+  });
+  const doneIn = (ls: Course['phases'][number]['lessons']) => ls.filter(l => c.state.done[l.id]).length;
+  let stageLs = $derived((phasesByStage.get(cur) ?? []).flatMap(x => x.p.lessons));
+  let stageDone = $derived(doneIn(stageLs));
   // Each stage lists what it first needs; `i` stays the course-wide index that state.have uses.
   // A web search, not a stored link: it cannot go dead, and it matches this computer's system.
   const guide = (x: { name: string; kind: string; url?: string }) => x.url || 'https://duckduckgo.com/?q=' + enc(x.kind === 'tool'
     ? `how to install ${x.name} on ${({ windows: 'Windows', macos: 'Mac', linux: 'Linux' } as Record<string, string>)[appState.config.os ?? ''] ?? 'my computer'} for beginners`
     : `${x.name} beginner guide where to buy`);
-  let stageNeeds = $derived((c.needs ?? []).map((x, i) => ({ x, i })).filter(({ x }) => !tabbed || (x.stage ?? 1) === cur + 1));
-  let here = $derived(stageLs.includes(next) && !c.state.done[next.id] ? next : stageLs.find(l => !c.state.done[l.id]));
-  let herePhase = $derived(here ? c.phases.findIndex(p => p.lessons.includes(here!)) : -1);
+  let needs = $derived((c.needs ?? []).map((x, i) => ({ x, i })));
   let milestone = $derived(stageLs.find(l => l.checkpoint && !c.state.portfolio?.[l.id]?.attempts.some(a => a.mode === 'independent')) ?? stageLs.find(l => l.checkpoint));
   let activity = $state<Activity | null>(appState.activity), mistakes = $state<Mistake[]>();
   let stageMistakes = $derived((mistakes ?? []).filter(m => stageLs.some(l => l.id === m.lesson)));
   const stageDoneAll = (i: number) => { const sl = stageLessons(c, i); return sl.length > 0 && sl.every(l => c.state.done[l.id]); };
-  const doneIn = (ls: Course['phases'][number]['lessons']) => ls.filter(l => c.state.done[l.id]).length;
   function rowState(l: Course['phases'][number]['lessons'][number]) {
     if (c.state.done[l.id]) return 'done';
     if (next === l && !complete) return 'next';
@@ -208,17 +224,27 @@
   {#if prefsOpen}<section class="note" id="video-prefs" aria-labelledby="video-prefs-title"><h2 id="video-prefs-title" tabindex="-1">Video preferences for this roadmap</h2><VideoPrefs initial={c.prefs} course={c} /><button type="button" class="link revise-cancel" onclick={() => { prefsOpen = false; menuEl?.querySelector<HTMLElement>('.menu-trigger')?.focus(); }}>Close</button></section>{/if}
   <form id="revise" class="note" hidden={!reviseOpen} onsubmit={e => { e.preventDefault(); void revise(); }}><strong>Change my roadmap</strong><p>Say what should change in the lessons you have not started. Your progress stays.</p><div class="own"><input id="ask" required maxlength="600" aria-label="What should change in the lessons you have not started?" placeholder="For example: show me how this is used in industry, with real applications" bind:value={ask} /><button class="btn" disabled={revising}><BusyLabel busy={revising} idle="Preview changes" label="Preparing options…" /> <Icon name="arrow" /></button></div>{#if revising}<Waiting skeleton="plans" title="Preparing roadmap options" hint="this can take about a minute" />{/if}{#if reviseError}<LoadError what="The options could not be prepared." error={reviseError} retry={() => void revise()} />{/if}{#if preview}<PlanOptions {preview} ask={originalAsk} cancel={() => preview = undefined} applied={() => { preview = undefined; reviseOpen = false; ask = ''; }} />{/if}<button type="button" class="link revise-cancel" hidden={!!preview} onclick={() => { reviseOpen = false; reviseError = ''; menuEl?.querySelector<HTMLElement>('.menu-trigger')?.focus(); }}>Cancel</button></form>
 
-  <div role={tabbed ? 'tabpanel' : undefined} aria-labelledby={tabbed ? `stage-tab-${cur}` : undefined}>{#key cur}<div class={`stage-swap ${stageDir}`}>
-    {#if c.stages?.length}{@const st = c.stages[cur]}<div class="sg-head"><p class="kicker">Stage {cur + 1} of {c.stages.length} · {stageDone} of {stageLs.length} lessons</p><h2>{st.title}</h2>{#if st.blurb}<p>{st.blurb}</p>{/if}</div>{/if}
-    {#if complete}<div class="celebrate"><strong>Roadmap complete.</strong><p>Every lesson is complete.</p><a class="btn" class:secondary={reviseOpen} href={href(c.id, ls[0].id)}>Open the first lesson <Icon name="arrow" /></a></div>
-    {:else if here}{@const blocked = locked(c, here)}<section class="next-card" aria-labelledby="next-title"><div class="grow"><div class="kicker">{here === next ? (n ? 'Where you are' : 'Start here') : 'First lesson in this stage'} · Lesson {herePhase + 1}.{c.phases[herePhase].lessons.indexOf(here) + 1}</div><h2 id="next-title">{here.title}</h2><p>{blocked ? `Opens after Stage ${cur} and its exam.` : here.stub ? 'The AI writes this phase when you open it.' : here.goal}</p></div>{#if blocked}<span class="btn secondary" aria-disabled="true"><Icon name="lock" /> Locked</span>{:else}<a class="btn" class:secondary={reviseOpen} href={href(c.id, here.id)}>{here === next && n ? 'Continue' : 'Open lesson'} <Icon name="arrow" /></a>{/if}</section>
-    {:else}<div class="celebrate"><strong>Stage complete.</strong><p>Every lesson in this stage is complete.{c.stages?.length ? ' Take the stage exam to prove it.' : ''}</p></div>{/if}
-  {#if stageNeeds.length}<details class="needs" use:slide open={!stageDone}><summary>{tabbed && cur ? `Before Stage ${cur + 1}` : 'Before you start'}: {stageNeeds.length} thing{stageNeeds.length === 1 ? '' : 's'} to have ready</summary><ul id="needs">{#each stageNeeds as { x, i } (i)}<li><label><input type="checkbox" checked={!!c.state.have?.[i] || !!(x.command && found && found[x.command])} disabled={!!(x.command && found && found[x.command])} onchange={e => { if (e.currentTarget.checked) (c.state.have ||= {})[i] = true; else delete c.state.have?.[i]; save(c); }} /><span><b>{x.name}</b>{#if x.why}<small>{x.why}</small>{/if}<a class="guide" href={guide(x)}>How to get it</a></span></label>{#if x.kind === 'tool' && x.command && found !== false}{#if !found}<span class="sk tag-line" role="status"><span class="sr">Checking</span></span>{:else}<span class="tag" class:ok={found[x.command]}>{found[x.command] ? 'Installed' : 'Not found on this computer'}</span>{#if !found[x.command] && appState.config.os !== 'windows'}<button type="button" class="btn secondary sm install" disabled={!!installing} onclick={() => void install(x.command!)}><BusyLabel busy={installing === x.command} idle="Install" label="Installing…" /></button>{/if}{/if}{/if}</li>{/each}</ul>{#if installError}<p class="err" role="alert">{installError}</p>{/if}</details>{/if}
+  {#each mountedStages as stage (stage)}
+    {@const active = stage === cur}
+    {@const shown = phasesByStage.get(stage) ?? []}
+    {@const panelLessons = shown.flatMap(x => x.p.lessons)}
+    {@const done = doneIn(panelLessons)}
+    {@const stageNeeds = needs.filter(({ x }) => !tabbed || (x.stage ?? 1) === stage + 1)}
+    {@const here = panelLessons.includes(next) && !c.state.done[next.id] ? next : panelLessons.find(l => !c.state.done[l.id])}
+    {@const herePhase = here ? shown.find(({ p }) => p.lessons.includes(here))?.i ?? -1 : -1}
+    <div class={`stage-swap ${active ? stageDir : ''}`} role={tabbed ? 'tabpanel' : undefined}
+      aria-labelledby={tabbed ? `stage-tab-${stage}` : undefined} aria-hidden={!active || undefined} inert={!active}>
+      {#if c.stages?.length}{@const st = c.stages[stage]}<div class="sg-head"><p class="kicker">Stage {stage + 1} of {c.stages.length} · {done} of {panelLessons.length} lessons</p><h2>{st.title}</h2>{#if st.blurb}<p>{st.blurb}</p>{/if}</div>{/if}
+      {#if complete}<div class="celebrate"><strong>Roadmap complete.</strong><p>Every lesson is complete.</p><a class="btn" class:secondary={reviseOpen} href={href(c.id, ls[0].id)}>Open the first lesson <Icon name="arrow" /></a></div>
+      {:else if here}{@const blocked = locked(c, here)}<section class="next-card" aria-labelledby={`next-title-${stage}`}><div class="grow"><div class="kicker">{here === next ? (n ? 'Where you are' : 'Start here') : 'First lesson in this stage'} · Lesson {herePhase + 1}.{c.phases[herePhase].lessons.indexOf(here) + 1}</div><h2 id={`next-title-${stage}`}>{here.title}</h2><p>{blocked ? `Opens after Stage ${stage} and its exam.` : here.stub ? 'The AI writes this phase when you open it.' : here.goal}</p></div>{#if blocked}<span class="btn secondary" aria-disabled="true"><Icon name="lock" /> Locked</span>{:else}<a class="btn" class:secondary={reviseOpen} href={href(c.id, here.id)}>{here === next && n ? 'Continue' : 'Open lesson'} <Icon name="arrow" /></a>{/if}</section>
+      {:else}<div class="celebrate"><strong>Stage complete.</strong><p>Every lesson in this stage is complete.{c.stages?.length ? ' Take the stage exam to prove it.' : ''}</p></div>{/if}
+      {#if stageNeeds.length}<details class="needs" use:slide open={!done}><summary>{tabbed && stage ? `Before Stage ${stage + 1}` : 'Before you start'}: {stageNeeds.length} thing{stageNeeds.length === 1 ? '' : 's'} to have ready</summary><ul>{#each stageNeeds as { x, i } (i)}<li><label><input type="checkbox" checked={!!c.state.have?.[i] || !!(x.command && found && found[x.command])} disabled={!!(x.command && found && found[x.command])} onchange={e => { if (e.currentTarget.checked) (c.state.have ||= {})[i] = true; else delete c.state.have?.[i]; save(c); }} /><span><b>{x.name}</b>{#if x.why}<small>{x.why}</small>{/if}<a class="guide" href={guide(x)}>How to get it</a></span></label>{#if x.kind === 'tool' && x.command && found !== false}{#if !found}<span class="sk tag-line" role="status"><span class="sr">Checking</span></span>{:else}<span class="tag" class:ok={found[x.command]}>{found[x.command] ? 'Installed' : 'Not found on this computer'}</span>{#if !found[x.command] && appState.config.os !== 'windows'}<button type="button" class="btn secondary sm install" disabled={!!installing} onclick={() => void install(x.command!)}><BusyLabel busy={installing === x.command} idle="Install" label="Installing…" /></button>{/if}{/if}{/if}</li>{/each}</ul>{#if installError}<p class="err" role="alert">{installError}</p>{/if}</details>{/if}
 
-    <section class="route-board" aria-labelledby="lessons-heading"><h2 class="sr" id="lessons-heading">Lessons</h2>
-      {#each shown as { p, i: pi } (pi)}<details class="route-phase" use:slide id={`phase-${pi + 1}`} open={!p.lessons.every(l => c.state.done[l.id]) || shown.length === 1}><summary class="phase-flag"><Icon name="chevron" /><h3><span>Phase {pi + 1}</span>{p.title}</h3><b class="small">{doneIn(p.lessons)} / {p.lessons.length}{p.lessons.every(l => c.state.done[l.id]) ? ' · Complete' : ''}</b></summary>{#if p.blurb}<p class="phase-blurb">{p.blurb}</p>{/if}<div class="lesson-list route stagger">{#each p.lessons as l, li}{@const st = rowState(l)}<div class={`lesson-action-row route-item ${st}`}><a class={`lesson-row ${st}`} href={href(c.id, l.id)} aria-current={st === 'next' ? 'step' : undefined}><span class="state route-stop" aria-hidden="true">{#if st === 'done'}<Icon name="check" />{:else if st === 'locked'}<Icon name="lock" />{/if}</span><span class="num">{pi + 1}.{li + 1}</span><span class="stop-title">{l.title}{#if l.added} <span class="tag accent">Added for you</span>{/if}</span><span class="stop-meta">{META[st]}</span></a><LessonActions {c} {l} compact /></div>{/each}</div></details>{/each}
-    </section>
-  </div>{/key}</div>
+      <section class="route-board" aria-labelledby={`lessons-heading-${stage}`}><h2 class="sr" id={`lessons-heading-${stage}`}>Lessons</h2>
+        {#each shown as { p, i: pi } (pi)}<details class="route-phase" use:slide id={`phase-${pi + 1}`} open={!p.lessons.every(l => c.state.done[l.id]) || shown.length === 1}><summary class="phase-flag"><Icon name="chevron" /><h3><span>Phase {pi + 1}</span>{p.title}</h3><b class="small">{doneIn(p.lessons)} / {p.lessons.length}{p.lessons.every(l => c.state.done[l.id]) ? ' · Complete' : ''}</b></summary>{#if p.blurb}<p class="phase-blurb">{p.blurb}</p>{/if}<div class="lesson-list route">{#each p.lessons as l, li}{@const st = rowState(l)}<div class={`lesson-action-row route-item ${st}`}><a class={`lesson-row ${st}`} href={href(c.id, l.id)} aria-current={st === 'next' ? 'step' : undefined}><span class="state route-stop" aria-hidden="true">{#if st === 'done'}<Icon name="check" />{:else if st === 'locked'}<Icon name="lock" />{/if}</span><span class="num">{pi + 1}.{li + 1}</span><span class="stop-title">{l.title}{#if l.added} <span class="tag accent">Added for you</span>{/if}</span><span class="stop-meta">{META[st]}</span></a><LessonActions {c} {l} {active} compact /></div>{/each}</div></details>{/each}
+      </section>
+    </div>
+  {/each}
   {#if c.blueprint}<details class="note"><summary>Course blueprint and final challenge</summary><h3>{c.blueprint.challenge}</h3><p style="white-space:pre-line">{c.blueprint.criteria}</p><h3>Milestones</h3><p style="white-space:pre-line">{c.blueprint.milestones}</p></details>
   {:else}<details class="note"><summary>Design milestones for this course</summary>
     {#if draft}<form class="form-col" onsubmit={e => { e.preventDefault(); void retrofit(true); }}>
