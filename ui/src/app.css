@@ -76,6 +76,8 @@ main { padding: var(--s6) var(--s6) var(--s7); }
 .wrap { max-width: 1440px; margin: 0; }
 .wrap.narrow { max-width: var(--content); margin: var(--s7) auto 0; }
 .wrap.narrow.create, .wrap.narrow.settings { max-width: 860px; }
+/* Form pages start at the left gutter like every other page; only sessions, empty states and errors stay centred. */
+.wrap.narrow.settings, .wrap.narrow.import { margin: 0; }
 .row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
 /* A stacked form: its buttons sit apart from the field above them. No specificity, so a component's own margin wins. */
 :where(.form-col) > :where(.btn, .row) { margin-top: var(--s3); }
@@ -232,7 +234,7 @@ input[type=checkbox]:checked::after { content: ''; width: 9px; height: 5px; bord
 .stream-tail { white-space: pre-wrap; }
 .stream-tail .word { animation: word-in 500ms ease-out both; }
 @keyframes fade-in { from { opacity: 0; } }
-@keyframes word-in { from { opacity: 0; filter: blur(3px); } }
+@keyframes word-in { from { opacity: 0; } }
 .waiting.inline { padding: var(--s2) var(--s3); border: 0; background: none; gap: var(--s2); align-items: center; font-size: var(--t-sm); color: var(--muted); }
 
 /* ---------- Top bar ---------- */
@@ -273,6 +275,7 @@ mark { background: #fff1a8; color: inherit; border-radius: 3px; padding: 0 1px; 
 .top-link:hover, .top-link[aria-expanded=true] { background: var(--hover); color: var(--ink); text-decoration: none; }
 .top-link .icon { width: 14px; height: 14px; }
 .top-link .count { font-size: 11px; font-weight: 650; background: var(--accent); color: var(--on-accent); border-radius: 999px; padding: 1px 6px; }
+.top.setup { border-bottom-color: transparent; }
 .window-controls { display: flex; align-self: stretch; margin-left: var(--s2); }
 .window-controls button { width: 40px; border: 0; background: none; color: var(--ink-2); display: grid; place-items: center; }
 .window-controls button:hover { background: var(--hover); color: var(--ink); }
@@ -350,8 +353,11 @@ mark { background: #fff1a8; color: inherit; border-radius: 3px; padding: 0 1px; 
 .video-status { display: flex; align-items: center; gap: var(--s2); font-size: var(--t-sm); color: var(--muted); margin: 0 0 var(--s4); }
 .needs { border-top: 1px solid var(--line); margin-bottom: var(--s4); }
 .needs summary { padding: var(--s3) var(--s4); font-weight: 550; font-size: var(--t-sm); }
-.needs ul { list-style: none; margin: 0; padding: 0 var(--s4) var(--s3); display: grid; gap: var(--s2); }
-.needs li { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
+.needs ul { list-style: none; margin: 0; padding: 0 var(--s4) var(--s3); display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: var(--s2) var(--s3); }
+/* Subgrid keeps every row's status pill and Install button in the same two columns. */
+.needs li { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: center; }
+.needs li > .tag, .needs li > .sk { grid-column: 2; justify-self: start; }
+.needs li > .install { grid-column: 3; }
 .needs label { display: flex; align-items: flex-start; gap: var(--s3); margin: 0; font-weight: 400; font-size: var(--t-sm); }
 .needs label input { margin-top: 2px; }
 .needs label b { font-weight: 550; display: block; }
@@ -810,6 +816,11 @@ button.option:hover:not(:disabled) { border-color: var(--accent); background: va
 .disclosure > summary::before { content: ""; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(-45deg); transition: transform var(--motion-fast) var(--motion-ease); }
 .disclosure[open] > summary::before { transform: rotate(45deg); }
 .disclosure > summary:hover { text-decoration: underline; text-underline-offset: 3px; }
+/* Plain collapsibles get the same chevron as .disclosure instead of the browser's triangle. */
+details:not(.disclosure, .route-phase, .tutor-steps, .us-prices):not(.answer-item details) > summary { display: flex; align-items: center; gap: var(--s2); list-style: none; }
+details:not(.disclosure, .route-phase, .tutor-steps, .us-prices):not(.answer-item details) > summary::-webkit-details-marker { display: none; }
+details:not(.disclosure, .route-phase, .tutor-steps, .us-prices):not(.answer-item details) > summary::before { content: ""; flex: none; width: 6px; height: 6px; margin: 0 2px; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(-45deg); transition: transform var(--motion-fast) var(--motion-ease); }
+details:not(.disclosure, .route-phase, .tutor-steps, .us-prices):not(.answer-item details)[open] > summary::before { transform: rotate(45deg); }
 /* Focused sessions: back link, title and content share one centred column. */
 .session-head .kicker { margin-bottom: 4px; }
 .session-count { font-size: var(--t-sm); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -1148,9 +1159,7 @@ details[open] > :not(summary) { animation: arrive var(--motion-enter) var(--moti
 #completed:not([hidden]), .celebrate { animation: unfold var(--motion-enter) var(--motion-ease) backwards; }
 #toast:not([hidden]) { animation: toast-arrive var(--motion-enter) var(--motion-ease) backwards; }
 .bar i { transform-origin: left; transition: transform var(--motion-slow) var(--motion-ease); animation: fill-progress var(--motion-slow) var(--motion-ease) backwards; }
-.route-item::before, .route-item::after { animation: route-grow var(--motion-enter) var(--motion-ease) backwards; }
 .lesson-steps::before { transform-origin: left; animation: fill-progress var(--motion-enter) var(--motion-ease) backwards; }
-.route-stop, .lesson-steps .step-number { animation: stop-appear var(--motion-enter) var(--motion-mark-ease) calc(120ms + var(--row-order, 0) * 20ms) backwards; }
 .complete-mark, .route-item.done .route-stop { position: relative; }
 .complete-mark::after, .route-item.done .route-stop::after { content: ""; position: absolute; inset: -2px; border: 1px solid var(--success); border-radius: 50%; pointer-events: none; opacity: 0; animation: ring-pulse var(--motion-slow) var(--motion-ease); }
 .complete-mark .check-mark, .route-item.done .check-mark { animation: draw-check var(--motion-slow) var(--motion-ease) backwards; }
@@ -1299,7 +1308,6 @@ details[open] > :not(summary) { animation: arrive var(--motion-enter) var(--moti
 .import-meta .small { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 #mistakes-roadmap { width: 300px; max-width: 100%; }
 .check-row { display: flex; align-items: center; gap: var(--s3); font-weight: 500; cursor: pointer; }
-.needs .install { margin-left: var(--s2); }
 .offline-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); font-size: var(--t-sm); color: var(--muted); margin: 0 0 var(--s3); }
 .offline-banner { margin: 0; padding: 6px var(--s4); font-size: var(--t-sm); background: var(--hover); color: var(--ink-2); text-align: center; }
 .cards-note { margin-top: var(--s2); }

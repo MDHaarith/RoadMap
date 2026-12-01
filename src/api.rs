@@ -238,7 +238,9 @@ impl App {
             ("GET", "api/settings") => {
                 let c = self.config();
                 let mut out = json!({"base":c.get("base").unwrap_or(&json!("")),"model":c.get("model").unwrap_or(&json!("")),"small":string(&c["small"]),"usage":self.usage(),"prices":c["prices"].as_object().cloned().unwrap_or_default(),"key_set":truth(&c["key"]),"theme":self.theme(),"videos":clean_prefs(&c["videos"]),
-                    "effort":self.default_effort(),"damaged":self.damaged()?,"goal":self.goal(),"os":std::env::consts::OS,"unsandboxed":truth(&c["unsandboxed"]),"telemetry":c["telemetry"] != false});
+                    "effort":self.default_effort(),"damaged":self.damaged()?,"goal":self.goal(),"os":std::env::consts::OS,"unsandboxed":truth(&c["unsandboxed"]),"telemetry":c["telemetry"] != false,
+                    // The intro screen greets only a new learner: someone with roadmaps from before it existed skips it.
+                    "profile":self.profile(),"intro":c["profile"].is_null() && self.course_files()?.is_empty()});
                 // Settings shows which AI programs this computer has.
                 out["opencode"] = json!(crate::harness::find_opencode().is_some());
                 out["claude"] = json!(crate::harness::find_claude().is_some());
@@ -261,6 +263,13 @@ impl App {
                 local_auth(&mut out);
                 out["ollama"] = json!(ollama.join().unwrap_or(false));
                 return Ok(out);
+            }
+            // The intro's answers; saving them, even empty when skipped, means the intro is done.
+            ("PUT", "api/profile") => {
+                let _guard = self.guard();
+                let profile = json!({"work":cap(string(&b["work"]).trim(),120),"why":cap(string(&b["why"]).trim(),400)});
+                self.write_config(&merge(self.config(), json!({"profile":profile})))?;
+                return Ok(json!({}));
             }
             ("PUT", "api/video-prefs") => {
                 let _guard = self.guard();
@@ -497,6 +506,21 @@ impl App {
                 crate::harness::install_opencode().map_err(Error::bad)?;
                 return Ok(json!({"opencode":true}));
             }
+            // Signing in to a service through OpenCode's hidden server: start, then poll until it is done.
+            ("GET", "api/opencode/status") => {
+                let installed = crate::harness::find_opencode().is_some();
+                let signed_in = if installed { crate::local_ai::opencode_signed_in()? } else { json!([]) };
+                let model = crate::local_ai::default_model(&if installed { self.opencode_models().unwrap_or_default() } else { vec![] });
+                return Ok(json!({"installed":installed,"signed_in":signed_in,"model":model}));
+            }
+            ("POST", "api/opencode/login") => return crate::local_ai::opencode_sign_in(&string(&b["id"])),
+            ("POST", "api/opencode/login/status") => {
+                return crate::local_ai::opencode_sign_in_status(&string(&b["id"]), &string(&b["attempt"]));
+            }
+            ("POST", "api/opencode/login/cancel") => {
+                crate::local_ai::opencode_sign_in_cancel(&string(&b["id"]), &string(&b["attempt"]))?;
+                return Ok(json!({}));
+            }
             ("POST", "api/chat/stop") => {
                 self.stop_chat.store(true, Ordering::Relaxed);
                 return Ok(json!({}));
@@ -519,6 +543,10 @@ impl App {
                     self.prefetch(cid.to_string());
                 }
                 self.fetch_transcripts(lessons(&c).flat_map(|l| list(&l["videos"]).to_vec()).collect());
+                // A roadmap made before this version gets the update instructions it has not had.
+                if c["upgraded"].as_u64().unwrap_or(0) < crate::prompts::UPGRADES.len() as u64 {
+                    self.upgrade(cid.to_string());
+                }
                 c["chats"] = self.read_side(&self.chat_file(cid)?);
                 c["saved_videos"] = json!(self.saved_videos(&c));
                 // Phases written since offline was turned on get their videos too.

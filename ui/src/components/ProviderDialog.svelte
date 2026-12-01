@@ -5,7 +5,7 @@
   const NO_KEY: Service[] = [
     { base: 'codex', name: 'ChatGPT', about: 'Roadmap signs in to your ChatGPT account, and your plan pays.', model: 'default' },
     { base: 'claude', name: 'Claude Code', about: `Roadmap asks the Claude Code on this computer, and your Claude plan pays. ${LOCAL_TUTOR}`, model: 'default', found: 'claude' },
-    { base: 'opencode', name: 'OpenCode', about: `Roadmap asks the OpenCode on this computer, so OpenCode Zen’s free models work without an account. ${LOCAL_TUTOR}`, model: 'opencode/big-pickle', found: 'opencode' },
+    { base: 'opencode', name: 'OpenCode', about: `Roadmap asks the OpenCode on this computer, so OpenCode Zen’s free models work without an account. ${LOCAL_TUTOR}`, model: 'opencode/deepseek-v4.1-flash-free', found: 'opencode' },
     { base: 'http://localhost:11434/v1', name: 'Ollama', about: 'Models running in Ollama on this computer.', found: 'ollama' }];
   const WITH_KEY: Service[] = [
     { base: 'https://opencode.ai/zen/v1', name: 'OpenCode Zen', about: 'OpenCode’s pay-as-you-go service. Get a key at opencode.ai.' },

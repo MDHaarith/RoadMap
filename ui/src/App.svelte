@@ -16,6 +16,7 @@
   import Confirm from './components/Confirm.svelte';
   import ProviderDialog from './components/ProviderDialog.svelte';
   import Library from './screens/Library.svelte';
+  import Intro from './screens/Intro.svelte';
   import Creation from './screens/Creation.svelte';
   import Overview from './screens/Overview.svelte';
   import Lesson from './screens/Lesson.svelte';
@@ -59,12 +60,11 @@
     if (!a || !/^https?:/i.test(a.href) || a.origin === location.origin) return;
     e.preventDefault(); void openUrl(a.href).catch(error => toast(message(error)));
   }
-  let online = $state(navigator.onLine);
-  $effect(() => { if (appState.screen === 'lesson' && appState.course && !appState.current) redirect(href(appState.course.id)); });
+  let online = $state(navigator.onLine);  $effect(() => { if (appState.screen === 'lesson' && appState.course && !appState.current) redirect(href(appState.course.id)); });
   // After a route change the clicked link is gone and focus falls to the page; start keyboard and screen-reader users at the new page title.
   $effect(() => {
     if (appState.screen === 'loading') return;
-    appState.routeVersion;
+    appState.page;
     void tick().then(() => {
       if (document.activeElement && document.activeElement !== document.body) return;
       const h = document.querySelector<HTMLElement>('main h1');
@@ -80,8 +80,9 @@
   {#if !online}<p class="offline-banner" role="status">You’re offline. Lessons, notes, practice and saved videos still work. The tutor and new lessons need the internet.</p>{/if}
   {#if !updates.dismissed && (updates.state === 'ready' || updates.state === 'download')}<aside class="update-notice"><UpdateStatus /><button class="btn ghost sm" aria-label="Dismiss update notice" onclick={() => updates.dismissed = true}>Dismiss</button></aside>{/if}
   {#if appState.saveError}<aside class="update-notice save-notice" role="alert"><span>Your progress is not saved yet. {appState.saveError} It stays here and is sent again with your next change.</span><button class="btn secondary sm" onclick={() => void flushSave()}>Try again</button></aside>{/if}
-  {#key appState.routeVersion}
-    {#if appState.screen === 'library'}<Library />
+  {#key appState.page}
+    {#if appState.config.intro && appState.screen === 'library'}<Intro />
+    {:else if appState.screen === 'library'}<Library />
     {:else if appState.screen === 'creation'}<Creation />
     {:else if appState.screen === 'overview' && appState.course}<Overview c={appState.course} />
     {:else if appState.screen === 'lesson' && appState.course && appState.current}<Lesson c={appState.course} l={appState.current} />
